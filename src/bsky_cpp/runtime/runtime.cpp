@@ -4,6 +4,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <new>
@@ -139,6 +140,10 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (startup_hook) startup_hook();
             if (options.mode == RuntimeMode::External) {
                 std::unique_lock<std::mutex> lifecycle(lifecycle_mutex);
+                // Keep the hub alive after an external public owner is
+                // destroyed while work is still in flight. Explicit
+                // finalization releases this guard.
+                external_lifetime_guard = shared_from_this();
                 hub.set_notifier(options.notifier.get());
                 hub.initialize();
                 if (post_initialize_hook) post_initialize_hook();
@@ -162,6 +167,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 std::thread([self = shared_from_this()] {
                     ExecutionScope scope(self.get());
                     try { self->hub.run(); } catch (...) { self->stop(); }
+                    self->release_deferred_async_transports();
                     std::lock_guard<std::mutex> done(self->mutex);
                     self->exited = true;
                     self->condition.notify_all();
@@ -480,7 +486,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     void complete_async(const std::shared_ptr<OperationState>& state,
                         const std::shared_ptr<detail::TypedResultSlot<TransportResponse>>& slot,
                         Result<TransportResponse> response) {
-        std::shared_ptr<AsyncTransport> released_transport;
+        if (async_handoff_test_hook) async_handoff_test_hook();
+        bool deferred_transport = false;
         bool already_completed = false;
         bool request_hub_stop = false;
         {
@@ -490,17 +497,17 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 return;
             }
             state->async_completion_claimed = true;
-            state->work_done = true;
-            released_transport = std::move(state->async_transport);
-            already_completed = state->completed;
-            if (already_completed) {
-                request_hub_stop = retire(state);
+            // Finalization must not observe an empty registry before the
+            // completion's adapter lease has reached its deferred owner.
+            if (state->async_transport) {
+                defer_async_transport_locked(std::move(state->async_transport));
+                deferred_transport = true;
             }
+            state->work_done = true;
+            already_completed = state->completed;
+            if (already_completed) request_hub_stop = retire(state);
         }
-
-        if (released_transport) {
-            defer_async_transport(std::move(released_transport));
-        }
+        if (deferred_transport) wake_deferred_async_cleanup();
         if (request_hub_stop) hub.request_stop();
         if (already_completed) return;
 
@@ -682,6 +689,9 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                     // and retire the admitted operation.
                     state->async_admission = OperationState::AsyncAdmission::none;
                     released_transport = std::move(state->async_transport);
+                    if (released_transport && async_transport_leases != 0U) {
+                        --async_transport_leases;
+                    }
                 }
                 released_transport.reset();
                 complete(state, Result<void>::failure(Error(
@@ -1134,6 +1144,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         std::lock_guard<std::mutex> lock(mutex);
         exited = true;
         external_consumer_active = false;
+        external_lifetime_guard.reset();
         condition.notify_all();
     }
 
@@ -1154,43 +1165,33 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         return request_hub_stop;
     }
 
-    void defer_async_transport(std::shared_ptr<AsyncTransport> transport) noexcept {
-        if (!transport) return;
-        bool stored = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto& slot : deferred_async_transports) {
-                if (!slot) {
-                    slot = std::move(transport);
-                    stored = true;
-                    break;
-                }
+    // Called under mutex, atomically with the completion claim/retirement.
+    void defer_async_transport_locked(std::shared_ptr<AsyncTransport> transport) noexcept {
+        for (auto& slot : deferred_async_transports) {
+            if (!slot) {
+                slot = std::move(transport);
+                return;
             }
         }
-        if (stored) {
-            wake_deferred_async_cleanup();
-            return;
-        }
 
-        // The lease bound and preallocated slots must agree. Keep this
-        // invariant-failure path noexcept and repair accounting if corrupted.
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (async_transport_leases != 0U) --async_transport_leases;
-        }
-        transport.reset();
+        // The lease bound and preallocated slots must agree. This is a
+        // fail-closed invariant violation, not a completion-thread fallback.
+        std::terminate();
     }
 
     void release_deferred_async_transports() noexcept {
+        std::size_t next_slot = 0U;
         for (;;) {
             std::shared_ptr<AsyncTransport> release;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                for (auto& slot : deferred_async_transports) {
-                    if (slot) {
-                        release = std::move(slot);
-                        break;
-                    }
+                while (next_slot != deferred_async_transports.size() &&
+                       !deferred_async_transports[next_slot]) {
+                    ++next_slot;
+                }
+                if (next_slot != deferred_async_transports.size()) {
+                    release = std::move(deferred_async_transports[next_slot]);
+                    ++next_slot;
                 }
             }
             if (!release) return;
@@ -1216,6 +1217,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     std::unordered_map<OperationState*, std::shared_ptr<OperationState>> operations;
     std::vector<std::shared_ptr<AsyncTransport>> deferred_async_transports;
     std::atomic<bool> deferred_cleanup_posted{false};
+    std::shared_ptr<RuntimeCore> external_lifetime_guard;
     std::size_t async_transport_leases = 0U;
     std::size_t blocking_operations = 0U;
     bool started = false;
@@ -1230,6 +1232,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     std::function<void()> post_initialize_test_hook;
     // Test-only gate invoked after registration while the admission mutex is held.
     std::function<void()> submit_admission_hook;
+    // Configured only while idle by the private deterministic test seam.
+    std::function<void()> async_handoff_test_hook;
     std::atomic<std::uint32_t> fault_mask{0U};
 
     bool consume_fault(RuntimeFaultPoint point) noexcept {
@@ -1306,6 +1310,11 @@ void RuntimeTestAccess::inject_fault(Runtime& runtime, RuntimeFaultPoint point) 
     runtime.m_core->fault_mask.fetch_or(bit, std::memory_order_release);
 }
 
+void RuntimeTestAccess::set_async_handoff_hook(Runtime& runtime,
+                                               std::function<void()> hook) {
+    runtime.m_core->async_handoff_test_hook = std::move(hook);
+}
+
 void RuntimeTestAccess::force_timeout(const OperationHandle& operation) noexcept {
     if (operation.m_state) operation.m_state->core->timeout(operation.m_state);
 }
@@ -1313,6 +1322,15 @@ void RuntimeTestAccess::force_timeout(const OperationHandle& operation) noexcept
 std::size_t RuntimeTestAccess::registered_operations(Runtime& runtime) {
     std::lock_guard<std::mutex> lock(runtime.m_core->mutex);
     return runtime.m_core->operations.size();
+}
+
+std::weak_ptr<RuntimeCore> RuntimeTestAccess::weak_core(Runtime& runtime) {
+    return runtime.m_core;
+}
+
+bool RuntimeTestAccess::shutdown_core(const std::weak_ptr<RuntimeCore>& core) {
+    auto live = core.lock();
+    return live && static_cast<bool>(live->shutdown(std::chrono::seconds(1)));
 }
 
 } // namespace detail

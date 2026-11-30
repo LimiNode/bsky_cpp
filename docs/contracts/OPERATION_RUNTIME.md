@@ -77,11 +77,24 @@ sleeping managed hub; the external consumer receives the same notification
 through its configured notifier. Deferred lease slots are prepared at runtime
 construction, so the normal lease handoff does not grow storage on the adapter
 thread. A failed wake post leaves the lease for the normal finalization path.
+Claiming a completion, handing its lease to a deferred slot, and marking native
+work done share one runtime critical section. Registry retirement cannot race
+ahead of that handoff. Managed execution performs a final drain after upstream
+shutdown and before publishing loop exit, including when stop bypasses another
+normal hub pass.
 In external mode, deferred adapter leases are bounded by `max_in_flight`;
 when that bound is reached, a new native async admission returns
 `Backpressure` until `process_once()` or finalization drains the deferred
 leases. This bound is separate from the active operation registry: a terminal
 operation may have left the registry while its adapter lease is still held.
+Each deferred-drain pass scans the preallocated slots once, destroying leases
+outside the runtime mutex. A concurrent completion that fills an already
+scanned slot is handled by a subsequent wake/pass or finalization. The slot
+capacity equals `max_in_flight`, and every occupied or pending slot has one
+counted lease; a missing free slot is an internal invariant violation and
+terminates rather than silently destroying the adapter on the completion
+thread. Synchronous rejection before adapter start releases its counted lease
+on the submission path, including deadline-task registration rejection.
 `start()` may be called concurrently for different operations on one adapter;
 the adapter must synchronize its state, reject a pre-cancelled token before a
 network side effect, and never invoke completion while holding an internal lock.
@@ -169,6 +182,21 @@ before processing and use its generation-aware wait after processing to avoid
 lost wakeups. Adding or cancelling an operation deadline wakes the configured
 external notifier. No borrowed notifier overload is provided.
 
+External mode also retains a core self-lease from startup until safe
+finalization. For reclaimable operation, the caller must keep `Runtime` alive
+until accepted native and blocking work has finished and `shutdown()` succeeds.
+Destroying the public object early requests stop but does not transfer loop
+ownership to a completion thread or private worker. If an already active
+consumer/shutdown invocation cannot finish finalization, the core, hub, worker
+object, notifier/executor leases, and deferred adapter leases are quarantined
+without a reclamation deadline. In particular, if no external consumer or
+shutdown owner remains, they may be retained for the rest of the process.
+This fallback prevents a private-worker self-join abort and completion-thread
+adapter destruction; it is not automatic cleanup or successful shutdown.
+Do not use public-object destruction as the normal shutdown mechanism for an
+active external runtime. The precise ownership/destruction cases are recorded
+in the [runtime lifecycle qualification](../research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
+
 `RuntimeOptions::executor` is a shared lifetime lease for callback dispatch.
 It accepts move-only tasks through `IExecutor::post()`, reports pre-admission
 rejection with `false`, and must enqueue asynchronously. An accepted task must
@@ -216,6 +244,9 @@ abort/suppression policy rather than executing arbitrary user callbacks on the
 shutdown caller. An idle external runtime can finish cleanup with no further
 external pass. An active external pass retains its state and finishes cleanup
 when it returns; shutdown never starts a second consumer to drain it.
+An active external blocking/native operation that outlives the public object
+uses the quarantine fallback above; its eventual transport completion alone
+does not perform hub shutdown on that transport's thread.
 
 `shutdown(timeout)` succeeds only after work, callback captures, and the loop
 are quiescent. A self-shutdown returns `ErrorCategory::QuiescencePending`; a
@@ -223,6 +254,9 @@ wait that reaches its deadline returns `ErrorCategory::ShutdownTimedOut`. The
 state remains alive and a later shutdown can succeed. Runtime stop itself and
 unfinished operation outcomes continue to use `ErrorCategory::Shutdown`.
 Repeated stop/shutdown is idempotent.
+After `ShutdownTimedOut`, retain the external runtime and retry shutdown after
+the transport cooperates. Destroying it instead forfeits the reclamation
+guarantee; a notifier does not provide a replacement consumer or finalizer.
 Running user code cannot be forcibly stopped. Work, notifier calls, callbacks,
 and capture destructors must remain short; deadlines cannot preempt a blocking
 capture destructor executed by the caller during closure.

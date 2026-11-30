@@ -21,9 +21,9 @@ adapter boundary without leaking kurlyk types into the foundation or creating a
 second scheduler. The source-backed reuse decisions are recorded in
 [`DEPENDENCY_REUSE_AUDIT.md`](../research/DEPENDENCY_REUSE_AUDIT.md).
 
-This ADR freezes the integration boundary only. It does not claim that an
-async adapter, XRPC codec, high-level Client, OAuth, or network operation is
-implemented.
+This ADR freezes the integration boundary. The transport-neutral M1d1 seam
+and fake adapter are implemented; a concrete network adapter, XRPC codec,
+high-level Client, OAuth, and real network operation are not implemented.
 
 ## Decision
 
@@ -32,8 +32,8 @@ implemented.
 - `Transport::send()` and `Runtime::submit_blocking()` remain the synchronous
   compatibility path. Native asynchronous operations must not route through
   that blocking bridge.
-- The future adapter introduces one transport-neutral completion seam owned by
-  the runtime/client integration. A concrete kurlyk adapter is optional and
+- The transport-neutral completion seam is owned by the runtime/client
+  integration. A concrete kurlyk adapter is optional and
   lives in an opt-in `bsky_cpp::kurlyk_adapter` component; foundation targets
   never discover kurlyk.
 - Request bytes, response bytes, headers, and diagnostic strings are owned by
@@ -71,6 +71,14 @@ implemented.
   In external mode, deferred adapter leases are bounded by
   `max_in_flight`; native async admission returns `Backpressure` until the
   external consumer drains those leases with `process_once()` or finalization.
+  This destruction placement requires a live finalization owner. An external
+  runtime destroyed before native completion keeps its core and adapter leases
+  quarantined if no active consumer/shutdown invocation can finalize. The
+  completion thread never becomes a fallback destructor/finalizer. Adapter
+  implementations must tolerate delayed destruction; a caller requiring
+  reclamation must retain the runtime through successful explicit shutdown.
+  This constrained abandonment policy is detailed in the
+  [runtime lifecycle qualification](../research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
 - Different runtime submissions may call one adapter instance's `start()`
   concurrently. The adapter owns synchronization of its state, must inspect a
   pre-cancelled token before causing a network side effect, and must not hold
@@ -157,8 +165,9 @@ The adapter test plan must include deterministic fake-network cases for:
   side effects; and
 - endpoint, redirect, authentication, secret-redaction, and rate-limit policy.
 
-These fixtures are acceptance gates for M1d implementation PRs, not evidence
-that this documentation-only ADR has implemented the adapter.
+These fixtures are acceptance gates for M1d implementation PRs. The fake seam
+tests establish only the implemented M1d1 subset, not a concrete network
+adapter or the broader XRPC/policy behavior.
 
 ## Consequences
 

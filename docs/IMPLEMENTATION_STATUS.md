@@ -53,10 +53,11 @@ A document, example, or roadmap item is not evidence of an implementation.
   remaining gates. This subset has passed independent source review and the
   post-merge workflow [42820527726](https://github.com/LimiNode/bsky_cpp/actions/runs/42820527726)
   (17/17 jobs). Full M1c remains partial: the optional future adapter and the
-  native asynchronous transport/client acceptance gates are intentionally
-  deferred to M1d.
+  high-level client acceptance gates remain open. The optional future adapter
+  is unimplemented; the transport-neutral native asynchronous seam is already
+  implemented as M1d1, separately from kurlyk/XRPC integration.
 
-### M1c conformance audit (2026-11-10)
+### M1c conformance audit (updated 2026-11-30)
 
 The following matrix records the post-merge audit against ADR-0002,
 ADR-0004--ADR-0007, and `contracts/OPERATION_RUNTIME.md`.
@@ -69,17 +70,20 @@ ADR-0004--ADR-0007, and `contracts/OPERATION_RUNTIME.md`.
 | Callback registration closure, suppression, capture release, and quiescence | Implemented and test-confirmed | `close_and_move_only_captures()`, executor lifecycle, typed callback lifetime, shutdown cases |
 | Move-only typed results and callbacks | Implemented and test-confirmed | `typed_operations()`, `typed_callback_lifetime()`, compile-time payload checks |
 | Executor ownership, rejection, and accepted-but-dropped tasks | Implemented and test-confirmed | `injected_executor_lifecycle()` and callback rejection tests |
-| Shutdown timeout, repeated shutdown, exception containment, and lifetime leases | Implemented and test-confirmed | shutdown/lifetime/fault tests plus TSan and sanitizer jobs |
+| Shutdown timeout, repeated shutdown, and exception containment | Implemented and test-confirmed | shutdown/lifetime/fault tests plus TSan and sanitizer jobs |
+| Runtime-controlled lifetime leases and external abandonment | Implemented with constrained quarantine policy; corrective qualification pending | PR #21 deadline rejection, blocking/native abandonment regressions; [lifecycle qualification](research/RUNTIME_LIFECYCLE_QUALIFICATION.md). Active external destruction without a finalization owner retains resources and is not reclaimable shutdown |
 | Cooperative `steady_clock` deadlines | Implemented and test-confirmed | `operation_deadline_semantics()` in managed and external modes |
 | Bounded synchronous transport bridge and private-worker wake-up ordering | Implemented and test-confirmed | `blocking_transport_bridge_semantics()`; PR #15 gate-controlled regressions |
 | Foundation/package isolation and installed runtime consumers | Implemented and test-confirmed | runtime-off/on CMake jobs, installed consumers, header/Doxygen checks |
 | Optional `std::future` adapter | Consciously deferred/optional | ADR-0002 and `OPERATION_RUNTIME.md`; no future adapter is required by M1c |
-| Native async transport, kurlyk/XRPC mapping, and high-level Client | Consciously deferred/optional | ROADMAP M1d; outside the merged runtime subset |
+| Transport-neutral native async seam | Implemented M1d1 subset; lifecycle corrective under review | `AsyncTransport`, `Runtime::submit_async()`, native completion and lease tests |
+| Kurlyk/XRPC mapping and high-level Client | Not implemented | ROADMAP M1d; real-network acceptance remains open |
 
-No M1c invariant was found that is implemented but lacks a required
-regression, and no unimplemented item is a blocker for the documented merged
-subset. The broader milestone remains partial until the explicitly deferred
-M1d boundaries are delivered and reviewed.
+The earlier merged-subset audit did not cover external abandonment with an
+active private worker or native adapter. PR #21 adds focused regressions and a
+constrained quarantine policy, but does not provide eventual reclamation after
+the last external owner disappears. The broader M1c/lifetime acceptance gate
+therefore remains partial; passing existing CI does not close that gap.
 
 - M1d1 native transport slice (PR #18, merge commit
   `a4e03f283581165fe3f0435dabd0e1337e841d64`): `Runtime::submit_async()` forwards one owned
@@ -93,6 +97,17 @@ M1d boundaries are delivered and reviewed.
   rejection, and adapter-lease release after completion. The exact-head CI
   matrix for PR #18 passed in runs `43655864314` and `43655867940`; this does
   not implement kurlyk, XRPC mapping, retries, or a high-level Client.
+
+### Current M1d and release boundary
+
+| Area | State | Evidence / gate |
+| --- | --- | --- |
+| M1d0 integration boundary | Documented/implemented contract | ADR-0008 and dependency reuse audit |
+| M1d1 transport-neutral async seam | Implemented and tested; PR #21 corrective qualification pending | `runtime/async_transport.hpp`, `Runtime::submit_async()`, `tests/runtime.cpp` |
+| Kurlyk network adapter | Not implemented | Concrete opt-in adapter and worker-lifetime qualification required |
+| HTTP/XRPC mapping | Not implemented | Encoding, decoding, transport/status/protocol classification required |
+| Real `app.bsky.actor.getProfile` | Not implemented | HTTPS end-to-end example and installed consumer required |
+| Public alpha | Blocked | Lifecycle corrective acceptance and a real read-only Bluesky scenario required; no release tag is authorized by this inventory |
 
 - M0 is complete as scoped: M0a/M0b are implemented and M0c remains the
   accepted documentation contract. Managed timed awaiter guarantees in the

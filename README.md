@@ -40,6 +40,9 @@ blocking transport bridge. Move-only payloads whose `Result<T>` move is
 `steady_clock` deadlines, and blocking bridge ownership/lifecycle are documented
 in
 [OPERATION_RUNTIME.md](docs/contracts/OPERATION_RUNTIME.md).
+External-mode users must retain `Runtime` through successful explicit shutdown.
+Early destruction safely retains active resources and does not guarantee their
+reclamation; see the [lifecycle matrix](docs/research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
 
 ## Includes
 
