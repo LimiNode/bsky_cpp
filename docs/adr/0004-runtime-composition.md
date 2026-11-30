@@ -80,8 +80,9 @@ The production runtime supports two modes over the same event-hub primitives:
   task managers and private workers. The pinned upstream snapshot aggregates
   queued awaiter deadlines and wakes the loop after awaiter registration, so
   managed timed awaiter delivery and timeout-driven cleanup are covered.
-- **External:** the caller owns the loop. The runtime installs a non-owning
-  notifier, calls `process_once()`, and explicitly aggregates module task,
+- **External:** the caller owns the loop. The runtime retains a shared notifier
+  lease, while the upstream hub borrows its pointer. The caller calls
+  `process_once()`, and the runtime explicitly aggregates module task,
   EventBus awaiter, and transport deadlines. It must not create a parallel
   TaskManager, EventBus, or client run loop.
 
@@ -115,6 +116,21 @@ terminal completion and callback quiescence. A borrowed external runtime is
 accepted only with an explicit caller lifetime guarantee. Destroying `Client`
 stops admission and initiates shutdown without invalidating operation state or
 callback captures.
+
+The external runtime retains a core self-lease until serialized finalization.
+The caller must retain the public `Runtime` until accepted native/blocking
+work finishes and `shutdown()` succeeds. Public destruction requests stop; it
+does not nominate an adapter completion thread or private worker as a safe hub
+finalizer. If no active consumer/shutdown invocation remains to finalize after
+that destruction, the self-lease quarantines the core and its resources,
+potentially for the rest of the process. This is a fail-closed abandonment
+policy, not eventual cleanup: it avoids private-worker self-join/abort and
+last-adapter destruction on a completion thread without adding a scheduler or
+waiter. A shutdown timeout therefore requires the caller to retain the runtime
+and retry after the transport cooperates. Full reclaimable external
+abandonment requires a separately reviewed finalization-owner handoff.
+The ownership, accounting, destruction threads, and qualification gaps are
+listed in [RUNTIME_LIFECYCLE_QUALIFICATION.md](../research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
 
 Transport cancellation is cooperative and may race with completion. Callback
 registration closes independently: close-before-start suppresses a queued

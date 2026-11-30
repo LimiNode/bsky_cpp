@@ -316,6 +316,15 @@ struct TypedResultSlot {
 /// submit(), stop, shutdown, and handles support concurrent calls. External
 /// processing has one consumer; overlapping/reentrant passes return Conflict.
 /// Object destruction/moving must not race access to that same Runtime object.
+/// In External mode the caller must retain the public Runtime until every
+/// accepted native or blocking operation has completed and shutdown() has
+/// succeeded. Destroying it earlier requests stop, but if no consumer or
+/// shutdown invocation remains to finalize the hub, the core and its worker,
+/// executor, notifier, and adapter leases are retained in a safety quarantine;
+/// completion threads never become the finalizer. This fallback prevents
+/// self-join and completion-thread destruction, but does not promise eventual
+/// reclamation. See OPERATION_RUNTIME.md and
+/// RUNTIME_LIFECYCLE_QUALIFICATION.md.
 /// Work, callbacks, notifier calls, and capture destructors must be short.
 /// Blocking transport work, when explicitly enabled, runs on one bounded
 /// event-hub private worker and never on the hub loop. No future adapter is
@@ -331,7 +340,15 @@ public:
     /// Constructs a runtime with the selected execution options.
     /// \param options Admission and lifecycle options.
     explicit Runtime(RuntimeOptions options = {});
-    /// Initiates stop without waiting; shared execution state owns cleanup.
+    /// Initiates stop without waiting.
+    ///
+    /// In Managed mode, the hub loop retains the shared execution state while
+    /// accepted work finishes. In External mode, destruction is a safe-stop
+    /// request only: callers must retain the public Runtime through accepted
+    /// native/blocking work and a successful shutdown() to reclaim resources.
+    /// If that owner disappears first, the core may remain quarantined until
+    /// process exit; the completion or private-worker thread never becomes a
+    /// finalizer.
     ~Runtime();
 
     Runtime(const Runtime&) = delete;
@@ -389,6 +406,11 @@ public:
     /// outcome, request cancellation from Transport, and never forcibly
     /// interrupt a running `send()` call. A response that arrives after a
     /// losing cancellation or timeout cannot replace the terminal outcome.
+    /// In External mode, retain the Runtime until `shutdown()` succeeds. If
+    /// its public owner is destroyed while `send()` is active, the runtime
+    /// quarantines the core and private-worker lease until an explicit
+    /// finalization owner can run; the worker never joins itself. This safety
+    /// fallback does not promise eventual reclamation.
     ///
     /// \param transport Shared lifetime lease for the blocking transport.
     /// \param request Owned request value.
@@ -425,6 +447,12 @@ public:
     /// runtime defers adapter-lease destruction to `process_once()` or final
     /// shutdown; those deferred leases are bounded by `max_in_flight` and
     /// temporarily produce `Backpressure` until the consumer makes a pass.
+    /// The caller must retain an External `Runtime` through successful
+    /// `shutdown()` to reclaim those leases. If the public owner is destroyed
+    /// while native work is accepted and no finalization owner remains, the
+    /// core and deferred adapter lease are quarantined; the completion thread
+    /// does not destroy the adapter or shut down the hub. Adapter
+    /// implementations must tolerate delayed destruction.
     ///
     /// \param transport Shared lifetime lease for the native async adapter.
     /// \param request Owned request value transferred to the adapter.
@@ -524,7 +552,10 @@ public:
     /// Queued work is aborted and queued callbacks suppressed. No user callback
     /// is run by shutdown(). A timeout returns ShutdownTimedOut; a call from
     /// this runtime's work/callback returns QuiescencePending without self-wait.
-    /// Shared state owns later cleanup in both cases.
+    /// For a retained External runtime, a timeout leaves the shared state and
+    /// leases available for a later shutdown attempt. Destroying that public
+    /// owner instead enters the documented quarantine policy when no
+    /// finalization owner remains; it is safe but does not promise reclamation.
     /// \param timeout Maximum shutdown wait.
     /// \return Success or a shutdown error.
     Result<void> shutdown(std::chrono::milliseconds timeout =
