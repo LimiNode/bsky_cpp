@@ -486,7 +486,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     void complete_async(const std::shared_ptr<OperationState>& state,
                         const std::shared_ptr<detail::TypedResultSlot<TransportResponse>>& slot,
                         Result<TransportResponse> response) {
-        if (async_handoff_test_hook) async_handoff_test_hook();
         bool deferred_transport = false;
         bool already_completed = false;
         bool request_hub_stop = false;
@@ -507,6 +506,10 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             already_completed = state->completed;
             if (already_completed) request_hub_stop = retire(state);
         }
+        // Test-only gate after the atomic lease handoff and retirement. A
+        // finalizer may now reclaim the deferred adapter while this callback
+        // still owns its operation state.
+        if (async_handoff_test_hook) async_handoff_test_hook();
         if (deferred_transport) wake_deferred_async_cleanup();
         if (request_hub_stop) hub.request_stop();
         if (already_completed) return;

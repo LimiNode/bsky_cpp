@@ -2783,8 +2783,8 @@ void native_async_transport_semantics() {
     }
 
     // Logical cancellation may already be terminal when native completion
-    // starts. Shutdown must still wait for the deferred lease handoff before
-    // retiring the native obligation, in both execution modes.
+    // starts. Pause after retirement: shutdown must already own the deferred
+    // lease and reclaim it before this completion callback is allowed to return.
     for (const auto mode : {RuntimeMode::Managed, RuntimeMode::External}) {
         Runtime runtime({mode, 1U});
         BSKY_RUNTIME_CHECK(runtime.start());
@@ -2806,16 +2806,13 @@ void native_async_transport_semantics() {
             completion(TransportResponse::create(200U));
         });
         handoff_entered.wait();
-        auto pending = runtime.shutdown(10ms);
-        BSKY_RUNTIME_CHECK(!pending &&
-                           pending.error().category() == ErrorCategory::ShutdownTimedOut);
-        BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 1U &&
-                           !destroyed->load(std::memory_order_acquire));
+        auto reclaimed = runtime.shutdown(1s);
+        BSKY_RUNTIME_CHECK(reclaimed && Access::registered_operations(runtime) == 0U &&
+                           destroyed->load(std::memory_order_acquire) &&
+                           !on_callback->load(std::memory_order_acquire));
         release_handoff.signal();
         completing.join();
-        BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
-        BSKY_RUNTIME_CHECK(destroyed->load(std::memory_order_acquire) &&
-                           !on_callback->load(std::memory_order_acquire));
+        BSKY_RUNTIME_CHECK(runtime.shutdown(0ms));
     }
 
     // An abandoned external native operation keeps the runtime core and its
