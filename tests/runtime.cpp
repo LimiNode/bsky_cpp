@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -43,6 +44,14 @@ private:
     std::condition_variable m_condition;
     bool m_open = false;
 };
+
+// A regular operation would consume the only registry slot at capacity one.
+// This task runs after the current drain, including its final lease decrement.
+void wait_for_hub_fence(Runtime& runtime) {
+    Gate passed;
+    BSKY_RUNTIME_CHECK(Access::post_hub_task(runtime, [&passed] { passed.signal(); }));
+    passed.wait();
+}
 
 class ControlledExecutor final : public IExecutor {
 public:
@@ -2113,14 +2122,15 @@ void blocking_transport_bridge_semantics() {
     {
         auto entered = std::make_shared<Gate>();
         auto release = std::make_shared<Gate>();
-        auto returned = std::make_shared<Gate>();
+        std::promise<void> worker_exit;
+        auto exited = worker_exit.get_future();
         std::weak_ptr<bsky_cpp::runtime::detail::RuntimeCore> core;
         auto transport = std::make_shared<FakeTransport>(
-            [entered, release, returned](const TransportRequest&,
-                                         CancellationToken) {
+            [entered, release, &worker_exit](const TransportRequest&,
+                                             CancellationToken) {
                 entered->signal();
                 release->wait();
-                returned->signal();
+                worker_exit.set_value_at_thread_exit();
                 return TransportResponse::create(200U);
             });
         {
@@ -2131,12 +2141,104 @@ void blocking_transport_bridge_semantics() {
             entered->wait();
         }
         release->signal();
-        returned->wait();
-        // The weak probe did not keep the core alive. Reclaim it from this
-        // safe test thread after checking the quarantine, not from the worker.
+        // Do not lock the weak probe until the task's local owner is gone.
+        BSKY_RUNTIME_CHECK(exited.wait_for(3s) == std::future_status::ready);
         BSKY_RUNTIME_CHECK(!core.expired());
         BSKY_RUNTIME_CHECK(Access::shutdown_core(core));
         BSKY_RUNTIME_CHECK(core.expired());
+    }
+}
+
+void external_adapter_self_shutdown() {
+    struct Adapter final : AsyncTransport {
+        explicit Adapter(Runtime& runtime) : m_runtime(runtime) {}
+        ~Adapter() override {
+            auto nested = m_runtime.shutdown(0ms);
+            BSKY_RUNTIME_CHECK(!nested &&
+                               nested.error().category() == ErrorCategory::QuiescencePending);
+        }
+        Result<void> start(TransportRequest, CancellationToken,
+                           Completion completion) override {
+            m_completion = std::move(completion);
+            return Result<void>::success();
+        }
+        Runtime& m_runtime;
+        Completion m_completion;
+    };
+
+    auto runtime = external(1U);
+    auto adapter = std::make_shared<Adapter>(runtime);
+    std::weak_ptr<Adapter> probe = adapter;
+    auto operation = runtime.submit_async(adapter, blocking_request());
+    BSKY_RUNTIME_CHECK(operation);
+    auto complete = std::move(adapter->m_completion);
+    adapter.reset();
+    complete(TransportResponse::create(200U));
+    BSKY_RUNTIME_CHECK(operation.value().is_completed() && !probe.expired());
+    // No consumer pass: shutdown itself must release the last adapter owner.
+    BSKY_RUNTIME_CHECK(runtime.shutdown(100ms));
+    BSKY_RUNTIME_CHECK(probe.expired());
+}
+
+void stop_at_native_gate(Runtime& runtime, Gate& entered, Gate& release,
+                         std::thread& producer) {
+    entered.wait();
+    runtime.request_stop();
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 1U &&
+                       !Access::hub_stop_requested(runtime));
+    release.signal();
+    producer.join();
+    // Check before shutdown: its own stop request could hide a missed wake.
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U &&
+                       Access::hub_stop_requested(runtime));
+    BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
+}
+
+void managed_stop_during_native_admission() {
+    Runtime runtime({RuntimeMode::Managed, 1U});
+    BSKY_RUNTIME_CHECK(runtime.start());
+    Gate entered, release;
+    auto transport = std::make_shared<FakeAsyncTransport>(
+        [&entered, &release](TransportRequest, CancellationToken token,
+                             AsyncTransport::Completion) {
+            entered.signal();
+            release.wait();
+            BSKY_RUNTIME_CHECK(token.is_cancellation_requested());
+            return Result<void>::failure(Error(ErrorCategory::Transport, "rejected"));
+        });
+    std::thread producer([&runtime, &transport] {
+        auto admission = runtime.submit_async(transport, blocking_request());
+        BSKY_RUNTIME_CHECK(!admission && admission.error().category() == ErrorCategory::Transport);
+    });
+    stop_at_native_gate(runtime, entered, release, producer);
+}
+
+void managed_stop_during_native_deadline() {
+    // Hold the submitter between terminalization and the final work retirement.
+    struct PausedExecutor final : IExecutor {
+        bool post(ExecutorTask) override {
+            entered.signal();
+            release.wait();
+            return false;
+        }
+        Gate entered, release;
+    };
+    for (const bool expired : {true, false}) {
+        auto executor = std::make_shared<PausedExecutor>();
+        Runtime runtime({RuntimeMode::Managed, 1U, {}, executor});
+        if (!expired) Access::close_executor(runtime); // Reject post_at before any hub pass.
+        BSKY_RUNTIME_CHECK(runtime.start());
+        auto transport = std::make_shared<FakeAsyncTransport>();
+        OperationOptions options;
+        options.deadline = Runtime::TimePoint::clock::now() + (expired ? -1s : 1h);
+        std::thread producer([&runtime, &transport, options, expired] {
+            auto operation = runtime.submit_async(transport, blocking_request(),
+                [](Result<TransportResponse>) { BSKY_RUNTIME_CHECK(false); }, options);
+            const auto expected = expired ? ErrorCategory::TimedOut : ErrorCategory::Shutdown;
+            BSKY_RUNTIME_CHECK(operation && operation.value().error_category() == expected);
+        });
+        stop_at_native_gate(runtime, executor->entered, executor->release, producer);
+        BSKY_RUNTIME_CHECK(transport->requests().empty());
     }
 }
 
@@ -2211,6 +2313,7 @@ void native_async_transport_semantics() {
         destruction_gate->wait();
         BSKY_RUNTIME_CHECK(destroyed->load(std::memory_order_acquire) &&
                            !on_callback->load(std::memory_order_acquire));
+        wait_for_hub_fence(runtime);
 
         auto next_transport = std::make_shared<FakeAsyncTransport>(
             [](TransportRequest, CancellationToken,
@@ -2662,9 +2765,7 @@ void native_async_transport_semantics() {
                 std::lock_guard<std::mutex> lock(probes[index]->mutex);
                 BSKY_RUNTIME_CHECK(probes[index]->destruction_thread == hub_thread);
             }
-            // A subsequent hub task runs after lease accounting has finished.
-            auto drained = runtime.submit(success());
-            BSKY_RUNTIME_CHECK(drained && drained.value().wait_for_completion(1s));
+            wait_for_hub_fence(runtime);
         }
         BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
     }
@@ -2877,5 +2978,8 @@ int main() {
     injected_executor_lifecycle();
     operation_deadline_semantics();
     blocking_transport_bridge_semantics();
+    external_adapter_self_shutdown();
+    managed_stop_during_native_admission();
+    managed_stop_during_native_deadline();
     native_async_transport_semantics();
 }

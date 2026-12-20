@@ -538,6 +538,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         CompletionCallback callback;
         std::shared_ptr<AsyncTransport> released_transport;
         event_hub::TaskId timeout_id = 0;
+        bool request_hub_stop = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             state->async_admission = OperationState::AsyncAdmission::rejected;
@@ -553,10 +554,10 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (released_transport && async_transport_leases != 0U) {
                 --async_transport_leases;
             }
-            operations.erase(state.get());
-            condition.notify_all();
+            request_hub_stop = retire(state);
         }
         if (timeout_id != 0) (void)module->tasks().cancel(timeout_id);
+        if (request_hub_stop) hub.request_stop();
         callback.reset();
         released_transport.reset();
     }
@@ -662,11 +663,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             }
             released_transport.reset();
             timeout(state);
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                state->work_done = true;
-                (void)retire(state);
-            }
+            finish_work(state);
             return Result<OperationHandle>::success(OperationHandle(state));
         }
 
@@ -701,11 +698,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                     ErrorCategory::Shutdown,
                     "deadline registration was rejected",
                     "runtime.deadline")));
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    state->work_done = true;
-                    (void)retire(state);
-                }
+                finish_work(state);
                 return Result<OperationHandle>::success(OperationHandle(state));
             }
             bool cancel_timeout = false;
@@ -800,6 +793,10 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (outcome_ready) complete(state, std::move(outcome));
         }
         work.reset();
+        finish_work(state);
+    }
+
+    void finish_work(const std::shared_ptr<OperationState>& state) {
         bool request_hub_stop = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -953,13 +950,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         }
         ExecutionScope scope(this);
         work.reset();
-        bool request_hub_stop = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            state->work_done = true;
-            request_hub_stop = retire(state);
-        }
-        if (request_hub_stop) hub.request_stop();
+        finish_work(state);
     }
 
     void cancel(const std::shared_ptr<OperationState>& state, ErrorCategory category) {
@@ -1142,6 +1133,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (options.mode != RuntimeMode::External || !stopping || exited ||
                 starting || !operations.empty()) return;
         }
+        // Adapter destructors can call shutdown while we own the consumer.
+        ExecutionScope scope(this);
         release_deferred_async_transports();
         hub.shutdown();
         std::lock_guard<std::mutex> lock(mutex);
@@ -1155,9 +1148,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     // the registry bounded even when observers retain completed handles.
     // The returned flag is consumed only after the mutex is released; no
     // event-hub or notifier call may run in this critical section.
-    bool retire(const std::shared_ptr<OperationState>& state) {
+    [[nodiscard]] bool retire(const std::shared_ptr<OperationState>& state) {
         bool request_hub_stop = false;
-        if (state->completed && state->work_done && state->callback_done) {
+        // Synchronous rejection ends a reservation without a terminal result.
+        const bool rejected = state->async_admission == OperationState::AsyncAdmission::rejected;
+        if ((state->completed || rejected) && state->work_done && state->callback_done) {
             const auto erased = operations.erase(state.get());
             if (erased != 0U && state->blocking && blocking_operations != 0U) {
                 --blocking_operations;
@@ -1282,6 +1277,14 @@ void RuntimeTestAccess::close_blocking_worker(Runtime& runtime) {
     if (runtime.m_core->blocking_module != nullptr) {
         runtime.m_core->blocking_module->tasks().close();
     }
+}
+
+bool RuntimeTestAccess::post_hub_task(Runtime& runtime, std::function<void()> task) {
+    return runtime.m_core->module->tasks().post(std::move(task)) != 0U;
+}
+
+bool RuntimeTestAccess::hub_stop_requested(Runtime& runtime) {
+    return runtime.m_core->hub.stop_requested();
 }
 
 void RuntimeTestAccess::set_admission_hook(Runtime& runtime,

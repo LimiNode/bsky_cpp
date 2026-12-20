@@ -33,7 +33,7 @@ replacement consumer or finalization owner.
 | Managed, public runtime retained | Hub-loop core lease and public runtime | Deferred adapter release and upstream shutdown on managed hub thread | Completion wakes the existing scheduler; no unrelated work is required |
 | Managed, public runtime destroyed during accepted work | Hub-loop core lease, operation state | Managed loop finalizes after work/callback obligations retire | Stop is cooperative; a transport that never completes may retain resources |
 | External, runtime retained and consumer active | Public runtime plus consumer's local core lease | `process_once()` drains adapter leases on the consumer thread | Caller must continue driving the one consumer while accepting work |
-| External, explicit shutdown after transport completion | Shutdown invocation's local core lease | Serialized consumer/lifecycle finalization; adapter destruction on shutdown caller | `hub.shutdown()` never overlaps a consumer pass |
+| External, explicit shutdown after transport completion | Shutdown invocation's local core lease | Serialized consumer/lifecycle finalization; adapter destruction on shutdown caller | `hub.shutdown()` never overlaps a consumer pass. Same-runtime shutdown from the deferred adapter destructor returns `QuiescencePending` without reacquiring the consumer mutex |
 | External, idle public destruction | Destructor's local core lease | Stop obtains consumer lease and finalizes on destruction caller | No further external pass is required when no active obligations remain |
 | External, public destruction during active consumer pass | Consumer's local core lease and core self-lease | Existing pass finalizes if registry is empty at handoff | If native/blocking work still remains after that pass, quarantine applies |
 | External, public destruction during blocking `send()` with no finalization owner | Core self-lease | Worker returns without destroying/joining its own hub; resources stay quarantined | No self-join abort; no eventual reclamation guarantee |
@@ -85,22 +85,40 @@ is left for a subsequent coalesced wake/pass or finalization. Destructors run
 outside the state mutex and may affect elapsed drain time. This change does
 not remove the separately documented O(N²) allocation-free stop traversal.
 
+## Stop and cleanup observations
+
+When stop is pending on a running hub, removing the last registry entry must
+signal the hub, not just the runtime condition variable. This includes a
+synchronous native rejection (no admitted handle) and both pre-start deadline
+outcomes (admitted handles). `retire()` decides under the state mutex; its
+caller requests hub stop after unlocking. The Managed tests hold the producer
+inside adapter admission or callback posting, request stop, then release it.
+They check the upstream stop flag **before** the first `shutdown()`, which
+could otherwise supply a missing signal. No extra task wakes that loop.
+
+The separate Managed capacity tests first observe adapter destruction with
+no new work, then post a fence directly to the hub. Destruction alone does
+not prove the lease decrement has run. The fence executes after the drain
+without reserving an operation slot, even at `max_in_flight == 1`.
+
 ## Qualification ledger
 
 `FIXED` below means the code and focused regression exist in this change; it
 does not imply that a new exact-head CI run has completed. Publish the exact
-commit and workflow run when qualifying this correction. Earlier CI on
-`18002e572023c722b6a27b06b70c9f9233f1235b` does not qualify a later diff.
+commit and workflow runs when qualifying this correction. Earlier CI on
+`707063fe26876dd5652a940c9651fdfc43d33319` does not qualify the stop fixes.
 
 | Finding | Classification | Evidence / remaining gate |
 | --- | --- | --- |
 | Deadline registration rejection leaked native lease capacity | FIXED | `operation_deadline_semantics()`: closed task manager, `max_in_flight == 1`, first handle is `Shutdown`, next native admission succeeds |
-| External private-worker abandonment could abort on self-join | FIXED with constrained policy | `blocking_transport_bridge_semantics()`: destroy public runtime after worker-entry handshake, release worker, observe return without abort; core self-lease quarantines hub |
+| External finalization could deadlock on adapter self-shutdown | FIXED | `external_adapter_self_shutdown()`: sole deferred owner, no consumer pass, nested `shutdown(0ms)` reports `QuiescencePending`, outer shutdown succeeds and adapter expires |
+| Last native reservation could retire without stopping Managed execution | FIXED | `managed_stop_during_native_admission()` and `managed_stop_during_native_deadline()`: rejected start, expired deadline and rejected timer registration all signal the hub before the first successful shutdown |
+| External private-worker abandonment could abort on self-join | FIXED with constrained policy | `blocking_transport_bridge_semantics()`: public runtime destroyed during `send()`; worker exits before the weak core probe is locked |
 | External native abandonment could destroy adapter on completion thread | FIXED with constrained policy | `native_async_transport_semantics()`: destroy public runtime before delayed completion; adapter remains retained and is not destroyed on callback thread |
 | Deferred drain restarted slot scan | FIXED | One forward scan in `release_deferred_async_transports()`; bounded burst regressions exercise release/capacity reuse |
 | Impossible slot overflow silently destroyed adapter on completion thread | FIXED | Count/slot invariant above; fail-closed invariant path in `defer_async_transport_locked()` |
 | Native retirement could precede deferred lease transfer during stop | FIXED | Atomic claim/handoff/retirement in `complete_async()`; Managed final drain; gated native-completion shutdown regression in both modes |
-| Managed burst cleanup/capacity regression missing | FIXED | Two gated bursts of 128 completions from four threads; sole runtime adapter owners; recorded hub-thread destruction; full next-burst admission |
+| Managed capacity check could race lease accounting | FIXED | `wait_for_hub_fence()` precedes reuse at capacity one and between two bursts of 128 completions from four threads; bursts also check hub-thread destruction |
 | Full reclaimable external abandonment without consumer/finalizer | STILL_OPEN | Current policy retains resources; requires separately reviewed ownership handoff before claiming this guarantee |
 | Native kurlyk adapter, HTTP/XRPC mapping, real `getProfile` | STILL_OPEN | No implementation or end-to-end network qualification exists; alpha remains blocked |
 
@@ -111,11 +129,13 @@ ASan/UBSan CI jobs. Job counts must be taken from the named workflow run, not
 combined with step or duplicate push/pull-request counts.
 
 Abandonment tests retain only a weak core probe while the public runtime is
-destroyed. They first establish quarantine, then use a private test-only
-shutdown hook from the safe test thread and verify that the weak core expires.
-This avoids masking the original last-owner defect with a strong test owner,
-and avoids deliberately leaking quarantined cores into LeakSanitizer. The hook
-is not an installed API or a production reclamation mechanism.
+destroyed. The blocking test uses `set_value_at_thread_exit()`: readiness
+follows destruction of the worker task's local operation owner, not merely
+return from `send()`. The native test joins the completion thread. Only then
+does either test check quarantine, lock the probe for private test-only
+shutdown on the test thread, and verify core expiry. This avoids masking a
+last-owner defect or leaking the quarantine into LeakSanitizer. The hook is
+not an installed API or a production reclamation mechanism.
 
 ## Compatibility and follow-up
 
