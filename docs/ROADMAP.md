@@ -94,8 +94,10 @@ invariant or contract from an earlier one.
   timed awaiters are covered for this runtime composition.
 - **Review status:** The implemented subset, including the bounded blocking
   transport bridge, is merged and independently reviewed. The broader M1c
-  gate remains partial by design; native async transport and the optional
-  future adapter are deferred to M1d.
+  gate remains partial by design. The optional future adapter is unimplemented;
+  the transport-neutral native async seam is implemented as M1d1. PR #21
+  corrects lifecycle/accounting paths, but reclaimable external abandonment
+  without a consumer/finalization owner remains open.
 - **Scope:** event-hub-cpp-backed managed and external execution composition,
   bounded operation admission, exactly-one terminal outcome, cancellation and
   completion races, typed `Result<T>` callback delivery, callback
@@ -119,6 +121,10 @@ invariant or contract from an earlier one.
   worker; it does not create a second scheduler or per-request thread. Future
   adapters remain unimplemented. The transport-neutral native async M1d1 seam
   is implemented and tested, but the broader acceptance gate is still open.
+  External callers must retain the runtime through successful shutdown;
+  premature destruction can quarantine active worker/adapter resources rather
+  than reclaim them. See the
+  [lifecycle qualification](research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
 - **Deferred:** native kurlyk forwarding, HTTP/XRPC mapping, retries,
   rate-limit partitions, header conversion, Lexicon datetime integration,
   WebSocket, replay, persistence, and OAuth.
@@ -137,12 +143,14 @@ invariant or contract from an earlier one.
 
 The implementation is intentionally split into small reviewable slices:
 
-- **M1d0 — integration contract:** inspect the pinned kurlyk API and freeze
+- **M1d0 — integration contract (documented):** inspect the pinned kurlyk API and freeze
   completion, cancellation, ownership, error, dependency, and test boundaries.
-- **M1d1 — native async transport:** add one adapter with a deterministic fake
-  and one end-to-end request. It forwards native completion into the existing
-  runtime; it does not call the blocking bridge, add a second scheduler, or
-  create per-request threads.
+- **M1d1 — native async seam (implemented subset):** `AsyncTransport`, its
+  deterministic fake, and `Runtime::submit_async()` forward native completion
+  into the existing runtime. This is not a network adapter or an end-to-end
+  Bluesky request. It does not call the blocking bridge, add a second
+  scheduler, or create per-request threads. The concrete kurlyk adapter and
+  real HTTPS operation remain unimplemented.
 - **M1d2 — basic XRPC:** add typed query/procedure encoding and response
   decoding with bounded buffers and protocol fixtures.
 - **M1d3 — policy and security:** add transport/HTTP/XRPC error mapping,
@@ -150,6 +158,12 @@ The implementation is intentionally split into small reviewable slices:
   policy, and secret-redaction tests.
 - **M1 closeout:** add DID/Handle resolution, endpoint discovery, and the
   first public read scenario with wire fixtures and installed-consumer checks.
+
+The current release gate is explicit: M1d0 is documented, the M1d1
+transport-neutral seam is implemented, and kurlyk, HTTP/XRPC mapping, and real
+`app.bsky.actor.getProfile` are not implemented. The first public alpha remains
+blocked until runtime lifecycle qualification and that read-only network
+scenario are accepted; the prepared release manifest alone does not satisfy it.
 
 ### M4 advanced infrastructure gates
 

@@ -70,5 +70,12 @@ aggregate initializers and submit calls; binary compatibility is not promised.
 - Shutdown waits for the blocking call only within its normal timeout policy.
   A blocked transport can therefore produce `ShutdownTimedOut`; releasing or
   otherwise cooperating with the transport is the application's responsibility.
+- An external runtime must remain owned through successful shutdown. If its
+  public owner is destroyed during `send()`, a core self-lease quarantines the
+  hub and private-worker object instead of allowing the final core owner to
+  disappear on that worker. The worker can return, but it does not call hub
+  shutdown or join itself. Without an already active external consumer/shutdown
+  owner, the quarantined resources may remain until process exit. This prevents
+  the self-join abort; it does not promise reclaimable external abandonment.
 - `kurlyk`, native asynchronous adapters, XRPC mapping, retries, and high-level
   client behavior remain outside this bridge.

@@ -91,6 +91,19 @@ may return while shared state reports `QuiescencePending`/
 `ShutdownTimedOut`; later cleanup is owned by that shared state and executor,
 not by a use-after-free path in the destroyed client.
 
+This is an ownership requirement, not a promise that arbitrary external-loop
+abandonment can reclaim resources. The current opt-in `Runtime` primitive has
+no high-level `Client` finalization owner. Managed mode retains a hub-loop lease
+until upstream shutdown. In external mode the caller must retain `Runtime`
+through completion of accepted native/blocking work and successful explicit
+shutdown. If it destroys the public object first and no active consumer or
+shutdown invocation can finalize, the core and its worker/adapter leases are
+quarantined, potentially until process exit. Native completion and private
+worker return must not become the last unsafe owner or perform self-join.
+They do not promise eventual reclamation without an external finalization
+owner. See [OPERATION_RUNTIME.md](OPERATION_RUNTIME.md) and the
+[lifecycle qualification](../research/RUNTIME_LIFECYCLE_QUALIFICATION.md).
+
 Callback registration races use the following rule: a callback queued but not
 started checks registration state at dispatch time and may be suppressed after
 `close`; a callback that has begun is in-flight and is allowed to finish. A
