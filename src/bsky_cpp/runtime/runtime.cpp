@@ -139,7 +139,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             }
             if (startup_hook) startup_hook();
             if (options.mode == RuntimeMode::External) {
-                std::unique_lock<std::mutex> lifecycle(lifecycle_mutex);
                 // Keep the hub alive after an external public owner is
                 // destroyed while work is still in flight. Explicit
                 // finalization releases this guard.
@@ -155,9 +154,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                     if (!stop_after_start) ready = true;
                     condition.notify_all();
                 }
-                lifecycle.unlock();
                 if (stop_after_start) {
-                    finalize_external_with_consumer();
+                    try_finalize_external();
                     return Result<void>::failure(Error(
                         ErrorCategory::Shutdown, "runtime stopped during start", "runtime.start"));
                 }
@@ -187,7 +185,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             }
             if (stop_after_start || exited_after_start) {
                 if (options.mode == RuntimeMode::External) {
-                    finalize_external_with_consumer();
+                    try_finalize_external();
                 }
                 return Result<void>::failure(Error(
                     ErrorCategory::Shutdown, "runtime stopped during start", "runtime.start"));
@@ -209,7 +207,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 condition.notify_all();
             }
             if (options.mode == RuntimeMode::External) {
-                finalize_external_with_consumer();
+                try_finalize_external();
             } else {
                 std::lock_guard<std::mutex> lock(mutex);
                 exited = true;
@@ -257,54 +255,46 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     Result<std::size_t> process_once() {
         if (executing_core == this) return Result<std::size_t>::failure(Error(
             ErrorCategory::Conflict, "reentrant external consumer", "runtime.process_once"));
-        std::unique_lock<std::mutex> consumer(consumer_mutex, std::try_to_lock);
-        if (!consumer.owns_lock()) {
-            return Result<std::size_t>::failure(Error(
-                ErrorCategory::Conflict, "external consumer already active", "runtime.process_once"));
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (options.mode != RuntimeMode::External || !ready || !accepting ||
-                stopping || exited) {
-                return Result<std::size_t>::failure(Error(
-                    ErrorCategory::Conflict, "runtime is not externally running", "runtime.process_once"));
-            }
-            external_consumer_active = true;
-        }
+        if (!claim_external_consumer()) return Result<std::size_t>::failure(Error(
+            ErrorCategory::Conflict, "runtime has no available external consumer", "runtime.process_once"));
         ExecutionScope scope(this);
         try {
             release_deferred_async_transports();
             const auto count = hub.process_once();
-            finish_external_pass(consumer);
+            std::function<void()> hook;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                hook = external_pass_hook;
+            }
+            if (hook) hook();
+            release_external_consumer();
             return Result<std::size_t>::success(count);
         } catch (...) {
             stop();
-            finish_external_pass(consumer);
+            release_external_consumer();
             return Result<std::size_t>::failure(Error(
                 ErrorCategory::Internal, "runtime processing failed", "runtime.process_once"));
         }
     }
 
     std::optional<Runtime::TimePoint> next_deadline() {
-        if (executing_core == this) return std::nullopt;
-        std::unique_lock<std::mutex> consumer(consumer_mutex, std::try_to_lock);
-        if (!consumer.owns_lock()) return std::nullopt;
+        if (executing_core == this || !claim_external_consumer()) return std::nullopt;
+        ExecutionScope scope(this);
         std::optional<Runtime::TimePoint> deadline;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (options.mode != RuntimeMode::External || !ready || !accepting ||
-                stopping || exited) return std::nullopt;
-            external_consumer_active = true;
+        try {
+            if (hub.has_pending()) {
+                deadline = std::chrono::steady_clock::now();
+            } else {
+                deadline = hub.next_deadline();
+                const auto awaiter =
+                    hub.bus().next_awaiter_deadline(event_hub::DispatchSource::queued);
+                if (awaiter && (!deadline || *awaiter < *deadline)) deadline = awaiter;
+            }
+        } catch (...) {
+            release_external_consumer();
+            throw;
         }
-        if (hub.has_pending()) {
-            deadline = std::chrono::steady_clock::now();
-        } else {
-            deadline = hub.next_deadline();
-            const auto awaiter =
-                hub.bus().next_awaiter_deadline(event_hub::DispatchSource::queued);
-            if (awaiter && (!deadline || *awaiter < *deadline)) deadline = awaiter;
-        }
-        release_external_consumer(consumer, false);
+        release_external_consumer();
         return deadline;
     }
 
@@ -496,20 +486,19 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 return;
             }
             state->async_completion_claimed = true;
-            // Finalization must not observe an empty registry before the
-            // completion's adapter lease has reached its deferred owner.
-            if (state->async_transport) {
-                defer_async_transport_locked(std::move(state->async_transport));
+            // A completion can arrive inside start(). Only the accepted
+            // admission may settle native work and hand its lease off.
+            if (state->async_admission == OperationState::AsyncAdmission::accepted) {
+                settle_async_work_locked(*state);
                 deferred_transport = true;
             }
-            state->work_done = true;
             already_completed = state->completed;
             if (already_completed) request_hub_stop = retire(state);
         }
         // Test-only gate after the atomic lease handoff and retirement. A
         // finalizer may now reclaim the deferred adapter while this callback
         // still owns its operation state.
-        if (async_handoff_test_hook) async_handoff_test_hook();
+        if (deferred_transport && async_handoff_test_hook) async_handoff_test_hook();
         if (deferred_transport) wake_deferred_async_cleanup();
         if (request_hub_stop) hub.request_stop();
         if (already_completed) return;
@@ -527,39 +516,38 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             }
         } catch (...) {
             slot->clear();
-            complete(state, Result<void>::failure(Error(
-                ErrorCategory::Internal,
-                "native async completion could not be retained",
-                "runtime.submit_async")));
+            try {
+                complete(state, Result<void>::failure(Error(
+                    ErrorCategory::Internal,
+                    "native async completion could not be retained",
+                    "runtime.submit_async")));
+            } catch (...) {
+                emergency_complete(state, ErrorCategory::Internal);
+            }
         }
     }
 
     void discard_async_admission(const std::shared_ptr<OperationState>& state) {
-        CompletionCallback callback;
+        ExecutionScope scope(this);
         std::shared_ptr<AsyncTransport> released_transport;
         event_hub::TaskId timeout_id = 0;
-        bool request_hub_stop = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             state->async_admission = OperationState::AsyncAdmission::rejected;
             state->callback_closed = true;
-            state->callback_cleanup = true;
-            callback = std::move(state->callback);
-            state->payload.reset();
             timeout_id = state->timeout_task_id;
             state->timeout_task_id = 0;
-            state->work_done = true;
-            state->callback_done = true;
             released_transport = std::move(state->async_transport);
-            if (released_transport && async_transport_leases != 0U) {
-                --async_transport_leases;
-            }
-            request_hub_stop = retire(state);
         }
         if (timeout_id != 0) (void)module->tasks().cancel(timeout_id);
-        if (request_hub_stop) hub.request_stop();
-        callback.reset();
+        close_callback(state);
+        const bool released = static_cast<bool>(released_transport);
         released_transport.reset();
+        if (released) {
+            std::lock_guard<std::mutex> lock(mutex);
+            --async_transport_leases;
+        }
+        finish_work(state);
     }
 
     Result<OperationHandle> submit_async(
@@ -694,10 +682,14 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                     }
                 }
                 released_transport.reset();
-                complete(state, Result<void>::failure(Error(
-                    ErrorCategory::Shutdown,
-                    "deadline registration was rejected",
-                    "runtime.deadline")));
+                try {
+                    complete(state, Result<void>::failure(Error(
+                        ErrorCategory::Shutdown,
+                        "deadline registration was rejected",
+                        "runtime.deadline")));
+                } catch (...) {
+                    emergency_complete(state, ErrorCategory::Shutdown);
+                }
                 finish_work(state);
                 return Result<OperationHandle>::success(OperationHandle(state));
             }
@@ -722,24 +714,37 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
 
         Result<void> admitted;
         try {
+            ExecutionScope scope(this);
             admitted = transport->start(std::move(request), state->cancellation.token(),
                                         std::move(completion));
         } catch (...) {
-            admitted = Result<void>::failure(Error(
+            transport.reset(); // The pending state still holds the lease.
+            discard_async_admission(state);
+            return Result<OperationHandle>::failure(Error(
                 ErrorCategory::Transport,
                 "native async transport start threw",
                 "runtime.submit_async"));
         }
+        transport.reset(); // Reconcile and release the remaining lease through state.
 
         if (!admitted) {
             discard_async_admission(state);
             return Result<OperationHandle>::failure(std::move(admitted.error()));
         }
 
+        bool deferred_transport = false;
+        bool request_hub_stop = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             state->async_admission = OperationState::AsyncAdmission::accepted;
+            if (state->async_completion_claimed) {
+                settle_async_work_locked(*state);
+                deferred_transport = true;
+                request_hub_stop = retire(state);
+            }
         }
+        if (deferred_transport) wake_deferred_async_cleanup();
+        if (request_hub_stop) hub.request_stop();
         dispatch_callback(state);
         return Result<OperationHandle>::success(OperationHandle(state));
     }
@@ -862,9 +867,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                                       : std::optional<ErrorCategory>(result.error().category());
                 state->payload.emplace(std::move(result));
                 state->completed = true;
-                if (!state->callback || state->callback_closed) {
+                if (state->callback_done || state->callback_closed) {
                     state->payload.reset();
-                    state->callback_done = true;
                 }
                 request_hub_stop = retire(state);
             }
@@ -883,7 +887,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     void deliver(const std::shared_ptr<OperationState>& state) {
         CompletionCallback callback;
         std::optional<Result<void>> result;
-        bool missing_payload = false;
         bool request_hub_stop = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -894,19 +897,12 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (state->payload) {
                 result.emplace(std::move(*state->payload));
                 state->payload.reset();
-            } else {
-                state->callback_started = false;
-                state->callback_done = true;
-                request_hub_stop = retire(state);
-                missing_payload = true;
             }
         }
-        if (missing_payload) {
-            if (request_hub_stop) hub.request_stop();
-            return;
-        }
         ExecutionScope scope(this);
-        try { callback(std::move(*result)); } catch (...) {}
+        if (result) {
+            try { callback(std::move(*result)); } catch (...) {}
+        }
         callback.reset(); // Captures must be destroyed before reporting quiescence.
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -968,7 +964,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     void emergency_complete(const std::shared_ptr<OperationState>& state,
                             ErrorCategory category,
                             bool request_cancellation = false) noexcept {
-        CompletionCallback callback;
         bool request_hub_stop = false;
         event_hub::TaskId timeout_id = 0;
         {
@@ -980,24 +975,14 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             timeout_id = state->timeout_task_id;
             state->timeout_task_id = 0;
             state->callback_closed = true;
-            state->callback_cleanup = true;
             state->error = category;
             state->payload.reset();
             state->completed = true;
-            callback = std::move(state->callback);
             request_hub_stop = retire(state);
         }
         if (timeout_id != 0) (void)module->tasks().cancel(timeout_id);
         if (request_hub_stop) hub.request_stop();
-        ExecutionScope scope(this);
-        callback.reset();
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            state->callback_cleanup = false;
-            state->callback_done = true;
-            request_hub_stop = retire(state);
-        }
-        if (request_hub_stop) hub.request_stop();
+        close_callback(state);
     }
 
     void stop() noexcept {
@@ -1031,15 +1016,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             condition.notify_all();
         }
         if (request_hub_stop) hub.request_stop();
-        bool consumer_active = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            consumer_active = external_consumer_active;
-        }
-        if (options.mode == RuntimeMode::External && executing_core != this && !consumer_active) {
-            std::unique_lock<std::mutex> consumer(consumer_mutex, std::try_to_lock);
-            if (consumer.owns_lock()) try_finalize_external();
-        }
+        if (executing_core != this) try_finalize_external();
     }
 
     Result<void> shutdown(std::chrono::milliseconds timeout) {
@@ -1048,98 +1025,70 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         std::unique_lock<std::mutex> lock(mutex);
         if (executing_core == this) return pending(ErrorCategory::QuiescencePending,
                                                    "quiescence is pending on the current invocation");
-        for (;;) {
-            if (operations.empty() && (!started || exited)) return Result<void>::success();
-
-            const bool external_finalize =
-                options.mode == RuntimeMode::External && started && !exited &&
-                !starting && !external_consumer_active && operations.empty();
-            if (external_finalize) {
-                lock.unlock();
-                std::unique_lock<std::mutex> consumer(consumer_mutex);
-                finalize_external();
-                lock.lock();
-                continue;
-            }
-
-            if (!condition.wait_until(lock, deadline, [this] {
-                    return (operations.empty() && (!started || exited)) ||
-                            (options.mode == RuntimeMode::External &&
-                             !starting && operations.empty() && !external_consumer_active);
-                })) {
-                return pending(ErrorCategory::ShutdownTimedOut,
-                               "shutdown deadline expired; quiescence is pending");
-            }
+        if (!condition.wait_until(lock, deadline, [this] {
+                return (operations.empty() && (!started || exited)) ||
+                       can_finalize_external_locked();
+            })) {
+            return pending(ErrorCategory::ShutdownTimedOut,
+                           "shutdown deadline expired; quiescence is pending");
         }
+        if (can_finalize_external_locked()) {
+            external_consumer_owned = true;
+            lock.unlock();
+            finalize_external();
+        }
+        return Result<void>::success();
     }
 
     static Result<void> pending(ErrorCategory category, const char* message) {
         return Result<void>::failure(Error(category, message, "runtime.shutdown"));
     }
 
-    void release_external_consumer(std::unique_lock<std::mutex>& consumer,
-                                   bool observe_hook) {
-        std::function<void()> hook;
-        if (observe_hook) {
-            std::lock_guard<std::mutex> lock(mutex);
-            hook = external_pass_hook;
-        }
-        if (hook) hook();
+    bool claim_external_consumer() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (options.mode != RuntimeMode::External || !ready || !accepting ||
+            stopping || exited || external_consumer_owned) return false;
+        external_consumer_owned = true;
+        return true;
+    }
 
-        bool should_finalize = false;
+    void release_external_consumer() noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            should_finalize = stopping && operations.empty();
-            if (!should_finalize) {
-                // Keep the core lock while handing the consumer mutex back.
-                // stop() therefore cannot miss the handoff between its final
-                // registry check and the end of this pass.
-                external_consumer_active = false;
-                consumer.unlock();
+            if (!stopping || !operations.empty()) {
+                external_consumer_owned = false;
                 condition.notify_all();
+                return;
             }
         }
-        if (should_finalize) finalize_external();
-    }
-
-    void finish_external_pass(std::unique_lock<std::mutex>& consumer) {
-        release_external_consumer(consumer, true);
-    }
-
-    void try_finalize_external() noexcept {
-        std::unique_lock<std::mutex> lifecycle(lifecycle_mutex, std::try_to_lock);
-        if (!lifecycle.owns_lock()) return;
-        finalize_external_locked();
-    }
-
-    void finalize_external_with_consumer() {
-        // Teardown order is consumer -> lifecycle -> runtime state. Startup
-        // releases lifecycle before taking this consumer lease.
-        std::unique_lock<std::mutex> consumer(consumer_mutex);
+        // Keep ownership across the handoff from processing to finalization.
         finalize_external();
     }
 
-    // Called only by the external single consumer or a shutdown waiter.
-    void finalize_external() {
-        std::unique_lock<std::mutex> lifecycle(lifecycle_mutex);
-        finalize_external_locked();
+    bool can_finalize_external_locked() const noexcept {
+        return options.mode == RuntimeMode::External && started && !starting &&
+               stopping && !exited && !external_consumer_owned && operations.empty();
     }
 
-    // lifecycle_mutex serializes this with external startup. No runtime mutex
-    // is held while calling upstream lifecycle code.
-    void finalize_external_locked() {
+    void try_finalize_external() noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (options.mode != RuntimeMode::External || !stopping || exited ||
-                starting || !operations.empty()) return;
+            if (!can_finalize_external_locked()) return;
+            external_consumer_owned = true;
         }
+        finalize_external();
+    }
+
+    // The logical consumer lease excludes concurrent processing and teardown.
+    // No mutex is held across adapter destruction or upstream shutdown.
+    void finalize_external() noexcept {
         // Adapter destructors can call shutdown while we own the consumer.
         ExecutionScope scope(this);
         release_deferred_async_transports();
         hub.shutdown();
         std::lock_guard<std::mutex> lock(mutex);
         exited = true;
-        external_consumer_active = false;
+        external_consumer_owned = false;
         external_lifetime_guard.reset();
         condition.notify_all();
     }
@@ -1152,7 +1101,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         bool request_hub_stop = false;
         // Synchronous rejection ends a reservation without a terminal result.
         const bool rejected = state->async_admission == OperationState::AsyncAdmission::rejected;
-        if ((state->completed || rejected) && state->work_done && state->callback_done) {
+        if (state->async_admission != OperationState::AsyncAdmission::pending &&
+            (state->completed || rejected) && state->work_done && state->callback_done) {
             const auto erased = operations.erase(state.get());
             if (erased != 0U && state->blocking && blocking_operations != 0U) {
                 --blocking_operations;
@@ -1163,7 +1113,14 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         return request_hub_stop;
     }
 
-    // Called under mutex, atomically with the completion claim/retirement.
+    // Both start() reconciliation and native completion are required. Transfer
+    // the lease before retirement so finalization cannot miss the handoff.
+    void settle_async_work_locked(OperationState& state) noexcept {
+        defer_async_transport_locked(std::move(state.async_transport));
+        state.work_done = true;
+    }
+
+    // Called under the state mutex.
     void defer_async_transport_locked(std::shared_ptr<AsyncTransport> transport) noexcept {
         for (auto& slot : deferred_async_transports) {
             if (!slot) {
@@ -1210,8 +1167,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     std::shared_ptr<IExecutor> executor;
     mutable std::mutex mutex;
     std::condition_variable condition;
-    std::mutex lifecycle_mutex;
-    std::mutex consumer_mutex;
     std::unordered_map<OperationState*, std::shared_ptr<OperationState>> operations;
     std::vector<std::shared_ptr<AsyncTransport>> deferred_async_transports;
     std::atomic<bool> deferred_cleanup_posted{false};
@@ -1224,7 +1179,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     bool accepting = false;
     bool stopping = false;
     bool exited = false;
-    bool external_consumer_active = false;
+    bool external_consumer_owned = false;
     std::function<void()> external_pass_hook;
     std::function<void()> startup_test_hook;
     std::function<void()> post_initialize_test_hook;
@@ -1416,7 +1371,8 @@ Result<std::size_t> Runtime::process_once() {
 }
 
 std::optional<Runtime::TimePoint> Runtime::next_deadline() {
-    return m_core ? m_core->next_deadline() : std::nullopt;
+    auto core = m_core;
+    return core ? core->next_deadline() : std::nullopt;
 }
 
 Result<OperationHandle> Runtime::submit(OperationWork work,

@@ -3,7 +3,7 @@
 ## Scope and decision
 
 This audit supplements [OPERATION_RUNTIME.md](../contracts/OPERATION_RUNTIME.md)
-and ADR-0004, ADR-0007, and ADR-0008 for PR #21. It separates operation
+and ADR-0004, ADR-0007, and ADR-0008. It separates operation
 completion, adapter-lease release, hub finalization, and public-object lifetime.
 The source is [`runtime.cpp`](../../src/bsky_cpp/runtime/runtime.cpp); the
 regressions are in [`tests/runtime.cpp`](../../tests/runtime.cpp).
@@ -33,7 +33,7 @@ replacement consumer or finalization owner.
 | Managed, public runtime retained | Hub-loop core lease and public runtime | Deferred adapter release and upstream shutdown on managed hub thread | Completion wakes the existing scheduler; no unrelated work is required |
 | Managed, public runtime destroyed during accepted work | Hub-loop core lease, operation state | Managed loop finalizes after work/callback obligations retire | Stop is cooperative; a transport that never completes may retain resources |
 | External, runtime retained and consumer active | Public runtime plus consumer's local core lease | `process_once()` drains adapter leases on the consumer thread | Caller must continue driving the one consumer while accepting work |
-| External, explicit shutdown after transport completion | Shutdown invocation's local core lease | Serialized consumer/lifecycle finalization; adapter destruction on shutdown caller | `hub.shutdown()` never overlaps a consumer pass. Same-runtime shutdown from the deferred adapter destructor returns `QuiescencePending` without reacquiring the consumer mutex |
+| External, explicit shutdown after transport completion | Shutdown invocation's local core lease | Exclusive finalization reservation; adapter destruction on shutdown caller | `hub.shutdown()` never overlaps a consumer pass. Same-runtime reentry returns `QuiescencePending`; a competing caller can time out while finalization is in progress |
 | External, idle public destruction | Destructor's local core lease | Stop obtains consumer lease and finalizes on destruction caller | No further external pass is required when no active obligations remain |
 | External, public destruction during active consumer pass | Consumer's local core lease and core self-lease | Existing pass finalizes if registry is empty at handoff | If native/blocking work still remains after that pass, quarantine applies |
 | External, public destruction during blocking `send()` with no finalization owner | Core self-lease | Worker returns without destroying/joining its own hub; resources stay quarantined | No self-join abort; no eventual reclamation guarantee |
@@ -57,9 +57,10 @@ the runtime mutex; adapter/capture destruction occurs outside that mutex.
 | --- | --- | --- | --- |
 | Registered, adapter not started | Present | One | `OperationState`; admission requires `L < N` and increments once |
 | Deadline already expired or deadline task rejected before `start()` | Present until callback/work retirement | Released directly | Submit path moves adapter lease out and decrements; adapter was never started |
-| Adapter rejects admission | Removed after reconciliation | Released directly unless inline completion already handed it off | Submission reconciles rejection, cancellation, and inline completion under one mutex |
+| Adapter rejects admission | Retained until reconciliation and callback destruction are complete | Released directly | Rejection cannot hand an adapter lease to the completion path, even after an inline completion |
 | Adapter accepted, no completion yet | Present, including logical cancellation/timeout | One | State retains adapter until its promised completion |
-| Native completion claims lease | May remain until callback retirement | One | State-to-deferred-slot handoff does not decrement |
+| Native completion before adapter admission is reconciled | Present | One | State keeps the lease through the return from `start()` |
+| Accepted native completion hands off lease | May remain until callback retirement | One | State-to-deferred-slot handoff does not decrement |
 | Deferred slot removed for destruction | Independent of registry | One until destruction returns | Consumer/hub/finalizer destroys outside mutex, then decrements |
 | Deferred destruction complete | None attributable to this lease | Zero | Capacity is reusable even if completed handles remain |
 
@@ -73,11 +74,11 @@ silently running an affinity-sensitive destructor on a completion thread.
 This is an invariant failure policy, not a normal overload policy; normal
 overload returns synchronous `Backpressure` before registration.
 
-Completion claim, slot transfer, and marking native work done are atomic under
-the runtime mutex. Finalization cannot observe registry retirement before the
-transfer. Managed execution also drains deferred slots after `hub.run()` returns
-and before reporting loop exit, so a final stop does not depend on one more
-ordinary processing pass.
+The second of admission acceptance or completion transfers the lease and marks
+native work done under the runtime mutex. Finalization cannot observe registry
+retirement before the transfer. Managed execution also drains deferred slots
+after `hub.run()` returns and before reporting loop exit, so a final stop does
+not depend on one more ordinary processing pass.
 
 Each deferred-drain pass advances once through the slot array, so its scan is
 O(N), not a restarted O(N²) scan. A concurrent insertion behind the scan cursor
@@ -110,6 +111,9 @@ commit and workflow runs when qualifying this correction. Earlier CI on
 
 | Finding | Classification | Evidence / remaining gate |
 | --- | --- | --- |
+| Terminalization or rejection could report quiescence while another thread destroyed a callback capture | FIXED | `callback_destruction_quiescence()`: blocked capture destructor, normal and emergency completion, and rejection racing stop |
+| Inline completion could retire the operation before native admission returned | FIXED | `shutdown_during_inline_async_completion()`: shutdown times out, the registry and adapter stay live, and the duplicate response cannot replace the first outcome |
+| A competing External shutdown could wait on the finalizer beyond its timeout | FIXED | `concurrent_external_shutdown_deadline()`: monotonic elapsed time and `ShutdownTimedOut` while the owner is still inside the deferred adapter destructor |
 | Deadline registration rejection leaked native lease capacity | FIXED | `operation_deadline_semantics()`: closed task manager, `max_in_flight == 1`, first handle is `Shutdown`, next native admission succeeds |
 | External finalization could deadlock on adapter self-shutdown | FIXED | `external_adapter_self_shutdown()`: sole deferred owner, no consumer pass, nested `shutdown(0ms)` reports `QuiescencePending`, outer shutdown succeeds and adapter expires |
 | Last native reservation could retire without stopping Managed execution | FIXED | `managed_stop_during_native_admission()` and `managed_stop_during_native_deadline()`: rejected start, expired deadline and rejected timer registration all signal the hub before the first successful shutdown |
@@ -117,7 +121,7 @@ commit and workflow runs when qualifying this correction. Earlier CI on
 | External native abandonment could destroy adapter on completion thread | FIXED with constrained policy | `native_async_transport_semantics()`: destroy public runtime before delayed completion; adapter remains retained and is not destroyed on callback thread |
 | Deferred drain restarted slot scan | FIXED | One forward scan in `release_deferred_async_transports()`; bounded burst regressions exercise release/capacity reuse |
 | Impossible slot overflow silently destroyed adapter on completion thread | FIXED | Count/slot invariant above; fail-closed invariant path in `defer_async_transport_locked()` |
-| Native retirement could precede deferred lease transfer during stop | FIXED | Atomic claim/handoff/retirement in `complete_async()`; Managed final drain; gated native-completion shutdown regression in both modes |
+| Native retirement could precede deferred lease transfer during stop | FIXED | Atomic handoff/retirement once completion and admission are reconciled; Managed final drain; gated native-completion shutdown regression in both modes |
 | Managed capacity check could race lease accounting | FIXED | `wait_for_hub_fence()` precedes reuse at capacity one and between two bursts of 128 completions from four threads; bursts also check hub-thread destruction |
 | Full reclaimable external abandonment without consumer/finalizer | STILL_OPEN | Current policy retains resources; requires separately reviewed ownership handoff before claiming this guarantee |
 | Native kurlyk adapter, HTTP/XRPC mapping, real `getProfile` | STILL_OPEN | No implementation or end-to-end network qualification exists; alpha remains blocked |
