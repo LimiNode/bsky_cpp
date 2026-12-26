@@ -15,8 +15,8 @@ absolute monotonic deadline through `OperationOptions`.
 `start()` enables admission once. Zero capacity is `InvalidArgument`; restart
 is `Conflict`. Validation or capacity rejection is synchronous and invokes no
 callback. Startup may race with `request_stop()` or `shutdown()`: the runtime
-serializes external `ModuleHub::initialize()` and `hub.shutdown()` through a
-separate lifecycle gate. If stop wins before startup completes, startup
+excludes External finalization while `ModuleHub::initialize()` is in progress.
+If stop wins before startup completes, startup
 returns `Shutdown`, finalization happens after initialization reaches a safe
 boundary, and no work is admitted. A stop after successful startup closes
 admission normally. Registration and capacity accounting share the runtime
@@ -67,9 +67,11 @@ the winning response. Cancellation and deadlines share the existing token and
 first-winner state; they do not create a waiter thread or a second scheduler.
 Terminal cancellation or timeout does not mean that the native request has
 finished: the operation remains in the active registry, retains its capacity,
-and keeps the adapter lease until the accepted adapter invokes its one
-completion. Only that completion releases the native-operation obligation. The
-lease handoff is drained by the existing runtime scheduler (or the external
+and keeps the adapter lease until both admission is reconciled after
+`start()` returns and the accepted adapter invokes its one completion. An
+inline completion cannot retire a pending admission. The existing cooperative
+token remains the adapter's only cancellation signal. The lease handoff is
+drained by the existing runtime scheduler (or the external
 consumer/finalization path), so the last adapter owner is not intentionally
 destroyed on the adapter's completion callback thread. A native completion
 posts one coalesced no-op task through the existing `TaskManager` to wake a
@@ -77,11 +79,11 @@ sleeping managed hub; the external consumer receives the same notification
 through its configured notifier. Deferred lease slots are prepared at runtime
 construction, so the normal lease handoff does not grow storage on the adapter
 thread. A failed wake post leaves the lease for the normal finalization path.
-Claiming a completion, handing its lease to a deferred slot, and marking native
-work done share one runtime critical section. Registry retirement cannot race
-ahead of that handoff. Managed execution performs a final drain after upstream
-shutdown and before publishing loop exit, including when stop bypasses another
-normal hub pass.
+The second of acceptance or completion hands the lease to a deferred slot and
+marks native work done in the same critical section. Registry retirement
+cannot race ahead of that handoff. Managed execution performs a final drain
+after upstream shutdown and before publishing loop exit, including when stop
+bypasses another normal hub pass.
 In external mode, deferred adapter leases are bounded by `max_in_flight`;
 when that bound is reached, a new native async admission returns
 `Backpressure` until `process_once()` or finalization drains the deferred
@@ -147,7 +149,10 @@ of the registry, and their terminal-error construction has the same fallback.
 `close()` suppresses a not-yet-started registration. An executing callback
 finishes normally. `await_quiescence()` waits until delivery is completed or
 suppressed **and callback captures have been released**, even if the handle is
-retained. A call on this executor's own work/callback does not wait and reports
+retained. A delivery or close path that takes ownership of the callback
+publishes quiescence only after its capture destructors return; an empty
+callback field alone does not establish quiescence. A call on this executor's
+own work/callback does not wait and reports
 the currently observed state. Completed registrations are removed from the
 runtime registry; it does not accumulate weak entries over time.
 
@@ -211,17 +216,18 @@ destruction may run user capture destructors and reenter runtime state. An
 executor may be destroyed on its callback thread and must not require a
 self-join.
 
-The finalization handoff is serialized by the core, consumer, and lifecycle
-gates. Startup does not publish an accepting external runtime until upstream
-initialization and the pending-stop decision are complete. A stop that arrives
+The runtime state mutex reserves one External consumer or finalizer at a time
+and is released before calling upstream code. Startup does not publish an
+accepting external runtime until upstream initialization and the pending-stop
+decision are complete. A stop that arrives
 while an external pass owns the consumer lease leaves finalization to that pass;
 the pass rechecks the registry before handing the lease back. If no pass is
 active, stop takes the consumer lease itself. `hub.shutdown()` is never called
 concurrently with `hub.process_once()`. When callbacks run on an injected
 executor, `shutdown()` performs this same final handoff after the callback
 executor has made the registry empty; the injected executor is never used as a
-second runtime consumer. Teardown takes locks in consumer, lifecycle, then
-brief runtime-state order; upstream calls hold none of the runtime mutexes.
+second runtime consumer. Competing callers wait on the runtime condition and
+do not acquire a mutex held by the finalizer across cleanup.
 
 Concurrent submit, cancellation, close, and shutdown are supported. Moving or
 destroying a particular public object must not race ordinary access to that
@@ -258,8 +264,9 @@ After `ShutdownTimedOut`, retain the external runtime and retry shutdown after
 the transport cooperates. Destroying it instead forfeits the reclamation
 guarantee; a notifier does not provide a replacement consumer or finalizer.
 Running user code cannot be forcibly stopped. Work, notifier calls, callbacks,
-and capture destructors must remain short; deadlines cannot preempt a blocking
-capture destructor executed by the caller during closure.
+and destructors must remain short. The timeout bounds waiting for another
+owner; it cannot preempt a capture or adapter destructor executed by the
+caller itself during closure or finalization.
 
 ## Package and compatibility
 
@@ -319,7 +326,9 @@ typed work/cancellation, running work/callback shutdown, concurrent
 admission/cancel/stop, overlapping external passes, self-waits, and runtime
 destruction on its own managed/external callback. Startup gates cover
 stop-before-start, stop during external initialization, managed startup races,
-and repeated concurrent shutdown without a second hub consumer.
+and repeated concurrent shutdown without a second hub consumer. Dedicated
+regressions hold a capture destructor, hold `start()` after inline completion,
+and measure a competing shutdown while the finalizer owns a blocked destructor.
 Assertions fail the test process in Debug and Release. Lifecycle tests use
 handshakes rather than sleeps; scheduler integration cases use only bounded
 steady-clock waits. Installed consumers and package-isolation checks run in CI

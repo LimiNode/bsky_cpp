@@ -2180,6 +2180,184 @@ void external_adapter_self_shutdown() {
     BSKY_RUNTIME_CHECK(probe.expired());
 }
 
+struct PausedDestruction {
+    PausedDestruction(Gate& entered, Gate& release, int& count)
+        : m_entered(entered), m_release(release), m_count(count) {}
+
+    ~PausedDestruction() {
+        m_entered.signal();
+        m_release.wait();
+        ++m_count;
+    }
+
+    Gate& m_entered;
+    Gate& m_release;
+    int& m_count;
+};
+
+void callback_destruction_quiescence() {
+    for (const bool terminalization_fault : {false, true}) {
+        Gate entered, release;
+        int destroyed = 0;
+        AsyncTransport::Completion complete;
+        auto transport = std::make_shared<FakeAsyncTransport>(
+            [&complete](TransportRequest, CancellationToken,
+                        AsyncTransport::Completion completion) {
+                complete = std::move(completion);
+                return Result<void>::success();
+            });
+        auto runtime = external(1U);
+        auto operation = runtime.submit_async(transport, blocking_request(),
+            [capture = std::make_unique<PausedDestruction>(entered, release, destroyed)](
+                Result<TransportResponse>) { BSKY_RUNTIME_CHECK(false); });
+        BSKY_RUNTIME_CHECK(operation);
+        auto& handle = operation.value();
+        std::thread closer([&handle] { handle.close_callback(); });
+        entered.wait();
+
+        if (terminalization_fault) Access::inject_fault(runtime, Fault::Terminalization);
+        complete(TransportResponse::create(200U));
+        BSKY_RUNTIME_CHECK(handle.is_completed());
+        BSKY_RUNTIME_CHECK(!handle.await_callback_quiescence(0ms));
+        auto timed_out = runtime.shutdown(0ms);
+        BSKY_RUNTIME_CHECK(!timed_out &&
+                           timed_out.error().category() == ErrorCategory::ShutdownTimedOut);
+        BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 1U);
+
+        complete(Result<TransportResponse>::failure(Error(ErrorCategory::Transport, "duplicate")));
+        release.signal();
+        closer.join();
+        BSKY_RUNTIME_CHECK(handle.await_callback_quiescence(0ms) && destroyed == 1);
+        if (terminalization_fault) {
+            BSKY_RUNTIME_CHECK(handle.error_category() == ErrorCategory::Internal);
+        } else {
+            BSKY_RUNTIME_CHECK(!handle.error_category());
+        }
+        BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U);
+        BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
+    }
+
+    // Admission rejection must not retire a reservation while stop owns its
+    // callback destruction, even though no handle is returned to the caller.
+    Gate start_entered, start_release, destructor_entered, destructor_release;
+    int destroyed = 0;
+    auto runtime = external(1U);
+    auto transport = std::make_shared<FakeAsyncTransport>(
+        [&](TransportRequest, CancellationToken, AsyncTransport::Completion) {
+            start_entered.signal();
+            start_release.wait();
+            return Result<void>::failure(Error(ErrorCategory::Transport, "admission rejected"));
+        });
+    std::thread submitter([&] {
+        auto admission = runtime.submit_async(transport, blocking_request(),
+            [capture = std::make_unique<PausedDestruction>(
+                 destructor_entered, destructor_release, destroyed)](Result<TransportResponse>) {
+                BSKY_RUNTIME_CHECK(false);
+            });
+        BSKY_RUNTIME_CHECK(!admission && admission.error().category() == ErrorCategory::Transport);
+    });
+    start_entered.wait();
+    std::thread stopper([&] { runtime.request_stop(); });
+    destructor_entered.wait();
+    start_release.signal();
+    submitter.join();
+
+    auto timed_out = runtime.shutdown(0ms);
+    BSKY_RUNTIME_CHECK(!timed_out &&
+                       timed_out.error().category() == ErrorCategory::ShutdownTimedOut);
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 1U);
+    destructor_release.signal();
+    stopper.join();
+    BSKY_RUNTIME_CHECK(destroyed == 1 && Access::registered_operations(runtime) == 0U);
+    BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
+}
+
+void shutdown_during_inline_async_completion() {
+    Gate entered, release;
+    auto executor = std::make_shared<ControlledExecutor>();
+    auto runtime = external(1U, executor);
+    auto transport = std::make_shared<FakeAsyncTransport>(
+        [&](TransportRequest, CancellationToken token, AsyncTransport::Completion completion) {
+            BSKY_RUNTIME_CHECK(!token.is_cancellation_requested());
+            completion(TransportResponse::create(200U));
+            entered.signal();
+            release.wait();
+            BSKY_RUNTIME_CHECK(token.is_cancellation_requested());
+            completion(Result<TransportResponse>::failure(Error(ErrorCategory::Transport, "duplicate")));
+            return Result<void>::success();
+        });
+    std::weak_ptr<AsyncTransport> adapter_lease = transport;
+    std::thread submitter([&] {
+        auto admission = runtime.submit_async(std::move(transport), blocking_request(),
+            [](Result<TransportResponse>) { BSKY_RUNTIME_CHECK(false); });
+        BSKY_RUNTIME_CHECK(admission && admission.value().is_completed() &&
+                           !admission.value().error_category() &&
+                           admission.value().await_callback_quiescence(0ms));
+    });
+    entered.wait();
+
+    BSKY_RUNTIME_CHECK(executor->size() == 0U);
+    auto timed_out = runtime.shutdown(0ms);
+    BSKY_RUNTIME_CHECK(!timed_out &&
+                       timed_out.error().category() == ErrorCategory::ShutdownTimedOut);
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 1U && !adapter_lease.expired());
+    release.signal();
+    submitter.join();
+    BSKY_RUNTIME_CHECK(executor->size() == 0U);
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U);
+    BSKY_RUNTIME_CHECK(runtime.shutdown(1s) && adapter_lease.expired());
+}
+
+void concurrent_external_shutdown_deadline() {
+    struct Adapter final : AsyncTransport {
+        Adapter(Gate& entered, Gate& release, int& destroyed)
+            : m_destruction(entered, release, destroyed) {}
+
+        Result<void> start(TransportRequest, CancellationToken,
+                           Completion completion) override {
+            m_completion = std::move(completion);
+            return Result<void>::success();
+        }
+
+        PausedDestruction m_destruction;
+        Completion m_completion;
+    };
+
+    Gate entered, release;
+    int destroyed = 0;
+    auto runtime = external(1U);
+    auto adapter = std::make_shared<Adapter>(entered, release, destroyed);
+    auto operation = runtime.submit_async(adapter, blocking_request());
+    BSKY_RUNTIME_CHECK(operation);
+    auto complete = std::move(adapter->m_completion);
+    adapter.reset();
+    complete(TransportResponse::create(200U));
+    BSKY_RUNTIME_CHECK(operation.value().is_completed());
+
+    std::thread owner([&] { BSKY_RUNTIME_CHECK(runtime.shutdown(2s)); });
+    entered.wait();
+    for (auto timeout : {0ms, 10ms}) {
+        const auto limit = std::chrono::steady_clock::now() + 1s;
+        auto waiter = std::async(std::launch::async, [&runtime, timeout] {
+            const auto start = std::chrono::steady_clock::now();
+            auto result = runtime.shutdown(timeout);
+            return std::make_pair(std::move(result), std::chrono::steady_clock::now() - start);
+        });
+        const bool returned_while_held = waiter.wait_until(limit) == std::future_status::ready;
+        if (!returned_while_held) release.signal();
+        BSKY_RUNTIME_CHECK(returned_while_held);
+        const auto [timed_out, elapsed] = waiter.get();
+        // Keep slack for scheduling on a shared runner, but measure the
+        // shutdown call itself rather than the lifetime of the test thread.
+        BSKY_RUNTIME_CHECK(elapsed >= timeout && elapsed <= timeout + 500ms);
+        BSKY_RUNTIME_CHECK(!timed_out &&
+                           timed_out.error().category() == ErrorCategory::ShutdownTimedOut);
+    }
+    release.signal();
+    owner.join();
+    BSKY_RUNTIME_CHECK(destroyed == 1 && runtime.shutdown(0ms));
+}
+
 void stop_at_native_gate(Runtime& runtime, Gate& entered, Gate& release,
                          std::thread& producer) {
     entered.wait();
@@ -2979,6 +3157,9 @@ int main() {
     operation_deadline_semantics();
     blocking_transport_bridge_semantics();
     external_adapter_self_shutdown();
+    callback_destruction_quiescence();
+    shutdown_during_inline_async_completion();
+    concurrent_external_shutdown_deadline();
     managed_stop_during_native_admission();
     managed_stop_during_native_deadline();
     native_async_transport_semantics();
