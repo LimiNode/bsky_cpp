@@ -111,6 +111,7 @@ commit and workflow runs when qualifying this correction. Earlier CI on
 
 | Finding | Classification | Evidence / remaining gate |
 | --- | --- | --- |
+| Deadline could win after `post_at()` but before async `start()` reservation | FIXED | `async_deadline_registration_race()`: production timeout is forced in the uncommitted-registration window; adapter start count remains zero, `TimedOut` is delivered once, capacity is reused, and shutdown succeeds |
 | Terminalization or rejection could report quiescence while another thread destroyed a callback capture | FIXED | `callback_destruction_quiescence()`: blocked capture destructor, normal and emergency completion, and rejection racing stop |
 | Inline completion could retire the operation before native admission returned | FIXED | `shutdown_during_inline_async_completion()`: shutdown times out, the registry and adapter stay live, and the duplicate response cannot replace the first outcome |
 | A competing External shutdown could wait on the finalizer beyond its timeout | FIXED | `concurrent_external_shutdown_deadline()`: monotonic elapsed time and `ShutdownTimedOut` while the owner is still inside the deferred adapter destructor |

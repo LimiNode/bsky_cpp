@@ -1660,6 +1660,109 @@ void operation_deadline_semantics() {
     }
 }
 
+void async_deadline_registration_race() {
+    auto executor = std::make_shared<ControlledExecutor>();
+    auto runtime = external(1U, executor);
+    Gate timer_registration, release_registration;
+    std::atomic<int> starts{0};
+    std::atomic<int> callbacks{0};
+    auto transport = std::make_shared<FakeAsyncTransport>(
+        [&starts](TransportRequest, CancellationToken,
+                  AsyncTransport::Completion) {
+            ++starts;
+            return Result<void>::failure(
+                Error(ErrorCategory::Internal, "transport started after timeout", "test.deadline"));
+        });
+    std::weak_ptr<AsyncTransport> transport_probe = transport;
+    Access::set_async_timeout_registration_hook(
+        runtime, [&](std::shared_ptr<bsky_cpp::runtime::detail::OperationState> state) {
+        Access::force_timeout_state(state);
+        timer_registration.signal();
+        release_registration.wait();
+        });
+
+    const auto deadline = Runtime::TimePoint::clock::now() + 40ms;
+    std::optional<Result<OperationHandle>> operation;
+    std::thread submitter([&] {
+        OperationOptions options;
+        options.deadline = deadline;
+        operation.emplace(runtime.submit_async(
+            std::move(transport), blocking_request(),
+            [&callbacks](Result<TransportResponse> result) {
+                BSKY_RUNTIME_CHECK(!result &&
+                                   result.error().category() == ErrorCategory::TimedOut);
+                ++callbacks;
+            },
+            options));
+    });
+    timer_registration.wait();
+
+    release_registration.signal();
+    submitter.join();
+    Access::set_async_timeout_registration_hook(runtime, {});
+
+    BSKY_RUNTIME_CHECK(operation.has_value() && operation.value());
+    auto& handle = operation.value().value();
+    BSKY_RUNTIME_CHECK(handle.is_completed() &&
+                       handle.error_category() == ErrorCategory::TimedOut);
+    BSKY_RUNTIME_CHECK(starts.load() == 0 && transport_probe.expired());
+    BSKY_RUNTIME_CHECK(executor->run_one());
+    BSKY_RUNTIME_CHECK(callbacks.load() == 1 &&
+                       handle.await_callback_quiescence(0ms));
+    transport_probe.reset();
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U);
+
+    auto recycled_transport = std::make_shared<FakeAsyncTransport>(
+        [](TransportRequest, CancellationToken,
+           AsyncTransport::Completion completion) {
+            completion(TransportResponse::create(204U));
+            return Result<void>::success();
+        });
+    auto recycled = runtime.submit_async(recycled_transport, blocking_request());
+    BSKY_RUNTIME_CHECK(recycled && recycled.value().wait_for_completion(1s));
+    BSKY_RUNTIME_CHECK(runtime.process_once());
+    BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U);
+    BSKY_RUNTIME_CHECK(runtime.shutdown(1s));
+}
+
+void inline_completion_then_admission_failure() {
+    struct InlineFailureTransport final : AsyncTransport {
+        explicit InlineFailureTransport(bool throws) : m_throws(throws) {}
+
+        Result<void> start(TransportRequest, CancellationToken,
+                           Completion completion) override {
+            completion(TransportResponse::create(200U));
+            m_late = std::move(completion);
+            if (m_throws) throw std::runtime_error("test async start failure");
+            return Result<void>::failure(
+                Error(ErrorCategory::Transport, "test async admission failure", "test.async_start"));
+        }
+
+        bool m_throws;
+        Completion m_late;
+    };
+
+    for (const bool throws : {false, true}) {
+        auto executor = std::make_shared<ControlledExecutor>();
+        auto runtime = external(1U, executor);
+        auto transport = std::make_shared<InlineFailureTransport>(throws);
+        std::weak_ptr<InlineFailureTransport> transport_probe = transport;
+        std::atomic<int> callbacks{0};
+        auto rejected = runtime.submit_async(
+            transport, blocking_request(),
+            [&callbacks](Result<TransportResponse>) { ++callbacks; });
+        BSKY_RUNTIME_CHECK(!rejected &&
+                           rejected.error().category() == ErrorCategory::Transport);
+        BSKY_RUNTIME_CHECK(callbacks.load() == 0 &&
+                           Access::registered_operations(runtime) == 0U);
+        transport->m_late(Result<TransportResponse>::failure(
+            Error(ErrorCategory::Transport, "late duplicate", "test.async_start")));
+        BSKY_RUNTIME_CHECK(callbacks.load() == 0 && !executor->run_one());
+        transport.reset();
+        BSKY_RUNTIME_CHECK(transport_probe.expired() && runtime.shutdown(1s));
+    }
+}
+
 void blocking_transport_bridge_semantics() {
     // The bridge is explicitly opt-in and validates its transport before
     // admission; these synchronous failures do not dispatch callbacks.
@@ -3155,6 +3258,8 @@ int main() {
     typed_terminal_races_and_faults();
     injected_executor_lifecycle();
     operation_deadline_semantics();
+    async_deadline_registration_race();
+    inline_completion_then_admission_failure();
     blocking_transport_bridge_semantics();
     external_adapter_self_shutdown();
     callback_destruction_quiescence();

@@ -22,6 +22,7 @@ struct OperationState {
     enum class AsyncAdmission {
         none,
         pending,
+        starting,
         accepted,
         rejected,
     };
@@ -693,16 +694,56 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 finish_work(state);
                 return Result<OperationHandle>::success(OperationHandle(state));
             }
+            // Test-only gate used to exercise the interval in which the
+            // upstream timer exists but its id has not yet been published in
+            // the operation state. It is intentionally outside the mutex so
+            // the timer can complete the operation on the external consumer.
+            if (async_timeout_registration_hook) async_timeout_registration_hook(state);
             bool cancel_timeout = false;
+            std::shared_ptr<AsyncTransport> released_transport;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (state->completed) {
                     cancel_timeout = true;
+                    state->async_admission = OperationState::AsyncAdmission::none;
+                    released_transport = std::move(state->async_transport);
+                    if (released_transport && async_transport_leases != 0U) {
+                        --async_transport_leases;
+                    }
                 } else {
                     state->timeout_task_id = timeout_id;
+                    state->async_admission = OperationState::AsyncAdmission::starting;
                 }
             }
             if (cancel_timeout) (void)module->tasks().cancel(timeout_id);
+            if (cancel_timeout) {
+                released_transport.reset();
+                dispatch_callback(state);
+                finish_work(state);
+                return Result<OperationHandle>::success(OperationHandle(state));
+            }
+        } else {
+            bool cancel_start = false;
+            std::shared_ptr<AsyncTransport> released_transport;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (state->completed) {
+                    cancel_start = true;
+                    state->async_admission = OperationState::AsyncAdmission::none;
+                    released_transport = std::move(state->async_transport);
+                    if (released_transport && async_transport_leases != 0U) {
+                        --async_transport_leases;
+                    }
+                } else {
+                    state->async_admission = OperationState::AsyncAdmission::starting;
+                }
+            }
+            if (cancel_start) {
+                released_transport.reset();
+                dispatch_callback(state);
+                finish_work(state);
+                return Result<OperationHandle>::success(OperationHandle(state));
+            }
         }
 
         auto completion = [weak = std::weak_ptr<OperationState>(state), slot](
@@ -816,6 +857,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             std::lock_guard<std::mutex> lock(mutex);
             if (!state->completed ||
                 state->async_admission == OperationState::AsyncAdmission::pending ||
+                state->async_admission == OperationState::AsyncAdmission::starting ||
                 state->async_admission == OperationState::AsyncAdmission::rejected ||
                 !state->callback || state->callback_closed || state->callback_done ||
                 state->callback_started || state->callback_dispatch_pending) {
@@ -1102,6 +1144,7 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         // Synchronous rejection ends a reservation without a terminal result.
         const bool rejected = state->async_admission == OperationState::AsyncAdmission::rejected;
         if (state->async_admission != OperationState::AsyncAdmission::pending &&
+            state->async_admission != OperationState::AsyncAdmission::starting &&
             (state->completed || rejected) && state->work_done && state->callback_done) {
             const auto erased = operations.erase(state.get());
             if (erased != 0U && state->blocking && blocking_operations != 0U) {
@@ -1186,6 +1229,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     // Test-only gate invoked after registration while the admission mutex is held.
     std::function<void()> submit_admission_hook;
     // Configured only while idle by the private deterministic test seam.
+    std::function<void(std::shared_ptr<OperationState>)> async_timeout_registration_hook;
+    // Configured only while idle by the private deterministic test seam.
     std::function<void()> async_handoff_test_hook;
     std::atomic<std::uint32_t> fault_mask{0U};
 
@@ -1246,6 +1291,17 @@ void RuntimeTestAccess::set_admission_hook(Runtime& runtime,
                                             std::function<void()> hook) {
     std::lock_guard<std::mutex> lock(runtime.m_core->mutex);
     runtime.m_core->submit_admission_hook = std::move(hook);
+}
+
+void RuntimeTestAccess::set_async_timeout_registration_hook(
+    Runtime& runtime,
+    std::function<void(std::shared_ptr<OperationState>)> hook) {
+    runtime.m_core->async_timeout_registration_hook = std::move(hook);
+}
+
+void RuntimeTestAccess::force_timeout_state(
+    const std::shared_ptr<OperationState>& state) noexcept {
+    if (state) state->core->timeout(state);
 }
 
 void RuntimeTestAccess::set_startup_hook(Runtime& runtime,

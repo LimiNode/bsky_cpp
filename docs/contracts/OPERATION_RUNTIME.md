@@ -84,6 +84,14 @@ marks native work done in the same critical section. Registry retirement
 cannot race ahead of that handoff. Managed execution performs a final drain
 after upstream shutdown and before publishing loop exit, including when stop
 bypasses another normal hub pass.
+
+For native async admission, a deadline task is published before `start()` is
+reserved. The reservation changes the state from pending to starting under the
+runtime mutex. If the deadline wins before that transition, the adapter is not
+started; its lease is released, the `TimedOut` outcome is delivered through the
+ordinary callback path, and capacity is reusable. Once starting is reserved,
+the adapter call owns the admission boundary and completion is reconciled after
+it returns.
 In external mode, deferred adapter leases are bounded by `max_in_flight`;
 when that bound is reached, a new native async admission returns
 `Backpressure` until `process_once()` or finalization drains the deferred
