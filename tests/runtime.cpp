@@ -1661,31 +1661,38 @@ void operation_deadline_semantics() {
 }
 
 void async_deadline_registration_race() {
+    struct StartProbe final : AsyncTransport {
+        explicit StartProbe(int& starts) : m_starts(starts) {}
+
+        Result<void> start(TransportRequest, CancellationToken,
+                           Completion) override {
+            ++m_starts;
+            return Result<void>::failure(
+                Error(ErrorCategory::Internal, "transport started after timeout", "test.deadline"));
+        }
+
+        int& m_starts;
+    };
+
     auto executor = std::make_shared<ControlledExecutor>();
     auto runtime = external(1U, executor);
     Gate timer_registration, release_registration;
-    std::atomic<int> starts{0};
+    int starts = 0;
     std::atomic<int> callbacks{0};
-    auto transport = std::make_shared<FakeAsyncTransport>(
-        [&starts](TransportRequest, CancellationToken,
-                  AsyncTransport::Completion) {
-            ++starts;
-            return Result<void>::failure(
-                Error(ErrorCategory::Internal, "transport started after timeout", "test.deadline"));
-        });
+    auto transport = std::make_shared<StartProbe>(starts);
     std::weak_ptr<AsyncTransport> transport_probe = transport;
     Access::set_async_timeout_registration_hook(
-        runtime, [&](std::shared_ptr<bsky_cpp::runtime::detail::OperationState> state) {
-        Access::force_timeout_state(state);
-        timer_registration.signal();
-        release_registration.wait();
+        runtime, [&](const auto& state) {
+            Access::force_timeout_state(state);
+            timer_registration.signal();
+            release_registration.wait();
         });
 
-    const auto deadline = Runtime::TimePoint::clock::now() + 40ms;
     std::optional<Result<OperationHandle>> operation;
     std::thread submitter([&] {
         OperationOptions options;
-        options.deadline = deadline;
+        // The hook drives the timeout; the clock must not skip registration.
+        options.deadline = Runtime::TimePoint::clock::now() + 1h;
         operation.emplace(runtime.submit_async(
             std::move(transport), blocking_request(),
             [&callbacks](Result<TransportResponse> result) {
@@ -1696,7 +1703,6 @@ void async_deadline_registration_race() {
             options));
     });
     timer_registration.wait();
-
     release_registration.signal();
     submitter.join();
     Access::set_async_timeout_registration_hook(runtime, {});
@@ -1705,11 +1711,11 @@ void async_deadline_registration_race() {
     auto& handle = operation.value().value();
     BSKY_RUNTIME_CHECK(handle.is_completed() &&
                        handle.error_category() == ErrorCategory::TimedOut);
-    BSKY_RUNTIME_CHECK(starts.load() == 0 && transport_probe.expired());
+    BSKY_RUNTIME_CHECK(starts == 0);
+    BSKY_RUNTIME_CHECK(transport_probe.expired());
     BSKY_RUNTIME_CHECK(executor->run_one());
-    BSKY_RUNTIME_CHECK(callbacks.load() == 1 &&
+    BSKY_RUNTIME_CHECK(callbacks.load() == 1 && !executor->run_one() &&
                        handle.await_callback_quiescence(0ms));
-    transport_probe.reset();
     BSKY_RUNTIME_CHECK(Access::registered_operations(runtime) == 0U);
 
     auto recycled_transport = std::make_shared<FakeAsyncTransport>(
