@@ -282,7 +282,7 @@ struct TypedResultSlot {
     /// Synchronizes producer completion with callback delivery. A running
     /// operation may finish its work after cancellation/timeout has already
     /// delivered the terminal callback.
-    mutable std::mutex mutex;
+    std::mutex mutex;
     /// Only a success needs a payload; errors travel in the terminal result.
     std::unique_ptr<Result<T>> result;
 
@@ -334,8 +334,8 @@ CompletionCallback typed_callback(std::shared_ptr<TypedResultSlot<T>> slot,
 
 /// Event-hub-cpp-backed operation runtime for non-blocking void and typed work.
 /// Work execution uses one managed hub thread or the external caller; callback
-/// delivery uses the selected `IExecutor` (the default adapter uses that same
-/// hub task manager).
+/// delivery uses the injected `IExecutor` or, by default, the same hub task
+/// manager directly.
 /// submit(), stop, shutdown, and handles support concurrent calls. External
 /// processing has one consumer; overlapping/reentrant passes return Conflict.
 /// Object destruction/moving must not race access to that same Runtime object.

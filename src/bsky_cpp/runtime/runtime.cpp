@@ -91,16 +91,6 @@ public:
                      event_hub::ModuleExecutionMode::private_thread, 1U}) {}
 };
 
-class EventHubExecutor final : public IExecutor {
-public:
-    explicit EventHubExecutor(RuntimeCore& core) noexcept : m_core(core) {}
-
-    bool post(MoveOnlyFunction<void()> task) override;
-
-private:
-    RuntimeCore& m_core;
-};
-
 struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     explicit RuntimeCore(RuntimeOptions value) : options(std::move(value)) {
         if (options.max_in_flight != 0U) {
@@ -113,9 +103,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             blocking_module =
                 &hub.emplace_module<BlockingTransportModule>();
         }
-        executor = options.executor
-                       ? std::move(options.executor)
-                       : std::make_shared<EventHubExecutor>(*this);
     }
 
     Result<void> start() {
@@ -329,6 +316,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     bool prepare_dispatch(const std::shared_ptr<OperationState>& state,
                           const OperationOptions& operation_options, bool expired) {
         const auto& deadline = operation_options.deadline;
+        // Only this submitter can change admission before start(). Stop and
+        // timeout may complete the operation but leave its reservation intact.
         const bool native = state->async_admission == OperationState::AsyncAdmission::pending;
         if (!native && !deadline) return true;
 
@@ -736,8 +725,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 std::weak_ptr<OperationState>(state));
             bool accepted = false;
             try {
-                accepted = executor->post(MoveOnlyFunction<void()>(
-                    [guard]() mutable { (*guard)(); }));
+                // Erase the callable once, in the chosen executor's task type.
+                auto task = [guard] { (*guard)(); };
+                accepted = options.executor
+                               ? options.executor->post(std::move(task))
+                               : module->tasks().post(std::move(task)) != 0U;
             } catch (...) {
                 accepted = false;
             }
@@ -1072,7 +1064,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     event_hub::ModuleHub hub;
     RuntimeModule* module = nullptr;
     BlockingTransportModule* blocking_module = nullptr;
-    std::shared_ptr<IExecutor> executor;
     mutable std::mutex mutex;
     std::condition_variable condition;
     std::unordered_map<OperationState*, std::shared_ptr<OperationState>> operations;
@@ -1112,15 +1103,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         return false;
     }
 };
-
-bool EventHubExecutor::post(MoveOnlyFunction<void()> task) {
-    try {
-        return m_core.module->tasks().post(
-                   [task = std::move(task)]() mutable { task(); }) != 0U;
-    } catch (...) {
-        return false;
-    }
-}
 
 CallbackDispatchGuard::~CallbackDispatchGuard() {
     if (invoked.load(std::memory_order_acquire)) return;
