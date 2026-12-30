@@ -437,38 +437,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         OperationWork work = [transport = std::move(transport),
                               request = std::move(request), slot](
                                  CancellationToken token) mutable {
-            auto response = transport->send(request, token);
-            auto produced = std::make_shared<Result<TransportResponse>>(
-                std::move(response));
-            const bool success = static_cast<bool>(*produced);
-            std::optional<Error> error;
-            if (!success) error.emplace(produced->error());
-            slot->store(std::move(produced));
-            if (success) return Result<void>::success();
-            return Result<void>::failure(std::move(*error));
+            return slot->store(transport->send(request, token));
         };
-
-        CompletionCallback erased_callback;
-        if (callback) {
-            erased_callback = [callback = std::move(callback), slot](
-                                  Result<void> terminal) mutable {
-                if (!terminal) {
-                    slot->clear();
-                    callback(Result<TransportResponse>::failure(
-                        Error(terminal.error())));
-                    return;
-                }
-                auto produced = slot->take();
-                if (produced) {
-                    callback(std::move(*produced));
-                    return;
-                }
-                callback(Result<TransportResponse>::failure(Error(
-                    ErrorCategory::Internal,
-                    "blocking transport result was not produced",
-                    "runtime.submit_blocking")));
-            };
-        }
+        auto erased_callback = detail::typed_callback(
+            slot, std::move(callback), "blocking transport result was not produced",
+            "runtime.submit_blocking");
 
         return submit(std::move(work), std::move(erased_callback),
                       std::move(operation_options), true);
@@ -505,18 +478,9 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         if (already_completed) return;
 
         try {
-            auto produced = std::make_shared<Result<TransportResponse>>(std::move(response));
-            const bool success = static_cast<bool>(*produced);
-            std::optional<Error> error;
-            if (!success) error.emplace(produced->error());
-            slot->store(std::move(produced));
-            if (success) {
-                complete(state, Result<void>::success());
-            } else {
-                complete(state, Result<void>::failure(std::move(*error)));
-            }
+            complete(state, slot->store(std::move(response)));
         } catch (...) {
-            slot->clear();
+            slot->take();
             try {
                 complete(state, Result<void>::failure(Error(
                     ErrorCategory::Internal,
@@ -567,31 +531,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             std::is_nothrow_move_constructible<Result<TransportResponse>>::value,
             "native async transport requires a nothrow-move response result");
         auto slot = std::make_shared<detail::TypedResultSlot<TransportResponse>>();
-        CompletionCallback erased_callback;
-        if (callback) {
-            erased_callback = [callback = std::move(callback), slot](
-                                  Result<void> terminal) mutable {
-                if (!terminal) {
-                    slot->clear();
-                    callback(Result<TransportResponse>::failure(
-                        Error(terminal.error())));
-                    return;
-                }
-                auto produced = slot->take();
-                if (produced) {
-                    callback(std::move(*produced));
-                    return;
-                }
-                callback(Result<TransportResponse>::failure(Error(
-                    ErrorCategory::Internal,
-                    "native async transport result was not produced",
-                    "runtime.submit_async")));
-            };
-        }
-
         auto state = std::make_shared<OperationState>();
         state->core = shared_from_this();
-        state->callback = std::move(erased_callback);
+        state->callback = detail::typed_callback(
+            slot, std::move(callback), "native async transport result was not produced",
+            "runtime.submit_async");
         state->callback_done = !state->callback;
         state->async_admission = OperationState::AsyncAdmission::pending;
         state->async_transport = transport;
