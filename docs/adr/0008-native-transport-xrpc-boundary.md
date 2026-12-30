@@ -57,7 +57,8 @@ high-level Client, OAuth, and real network operation are not implemented.
 - A successful `start()` is admission only. Terminal cancellation or timeout
   may be committed before the native request finishes, but the runtime keeps
   the operation registered, bounded capacity occupied, and the adapter lease
-  alive until the accepted adapter invokes its one completion. The lease is
+  alive until admission is reconciled after `start()` returns and the
+  accepted adapter invokes its one completion. The lease is
   then handed to the existing runtime scheduler or external finalization path
   for destruction, rather than intentionally destroying the last adapter
   owner on its completion callback thread. A native completion wakes the
