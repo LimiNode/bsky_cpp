@@ -40,7 +40,7 @@ The future package topology is intentionally explicit:
 | Component | Target | Dependency and role | Installation |
 | --- | --- | --- | --- |
 | Foundation | `bsky_cpp::bsky_cpp` | Current value/protocol/transport-neutral primitives | Default component; no optional dependency |
-| Production runtime | `bsky_cpp::runtime` | Requires `event-hub-cpp::event-hub-cpp` and Threads; owns scheduling/orchestration composition | Opt-in component; installed config calls `find_dependency(event-hub-cpp CONFIG)` |
+| Production runtime | `bsky_cpp::runtime` | Requires `event_hub::event_hub` and Threads; owns scheduling/orchestration composition | Opt-in component; installed config calls `find_dependency(event-hub-cpp CONFIG)` |
 | High-level Client API | provisional `bsky_cpp::client` | Requires the production runtime and an abstract async transport; no concrete network backend | Installable without kurlyk when another compatible transport is selected |
 | Kurlyk transport adapter | provisional `bsky_cpp::kurlyk_adapter` | Concrete backend for the runtime; requires the pinned kurlyk package and forwards native completion without exposing kurlyk DTOs | Opt-in adapter component; only this component discovers/exports kurlyk |
 | Other transport adapters | future transport-specific targets | Implement the same abstract async transport seam without changing Client | Independent opt-in components |
