@@ -28,7 +28,7 @@ implemented for M1c:
 | Component | Target shape | Dependency | Installation consequence |
 | --- | --- | --- | --- |
 | Foundation | `bsky_cpp::bsky_cpp` (current target) | none beyond the C++ standard library | installed by default; existing consumers remain dependency-free |
-| Runtime | `bsky_cpp::runtime` | `event-hub-cpp::event-hub-cpp` and Threads | opt-in component; config package uses `find_dependency(event-hub-cpp CONFIG)` |
+| Runtime | `bsky_cpp::runtime` | `event_hub::event_hub` and Threads | opt-in component; config package uses `find_dependency(event-hub-cpp CONFIG)` |
 | High-level Client | provisional transport-neutral Client target | `bsky_cpp::runtime` plus the abstract async transport seam | installable without kurlyk when another compatible backend is selected |
 | Kurlyk adapter | future `bsky_cpp::kurlyk_adapter` | runtime/Client seam plus `kurlyk::kurlyk` and its exported transitive dependencies | opt-in concrete adapter; only this component discovers/exports kurlyk |
 | Other transport adapters | future backend-specific targets | same abstract async transport seam | independently selectable; no Client API change |

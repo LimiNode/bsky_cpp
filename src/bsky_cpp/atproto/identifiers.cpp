@@ -1,4 +1,5 @@
 #include "bsky_cpp/atproto/identifiers.hpp"
+#include "bsky_cpp/core/detail/uri_syntax.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,19 +25,10 @@ Error invalid(std::string operation, std::string message) {
     return Error(ErrorCategory::InvalidArgument, std::move(message), std::move(operation));
 }
 
-bool is_alpha(char character) noexcept {
-    return (character >= 'a' && character <= 'z') ||
-           (character >= 'A' && character <= 'Z');
-}
-
-bool is_digit(char character) noexcept {
-    return character >= '0' && character <= '9';
-}
-
-bool is_hex(char character) noexcept {
-    return is_digit(character) || (character >= 'a' && character <= 'f') ||
-           (character >= 'A' && character <= 'F');
-}
+using detail::is_alpha;
+using detail::is_digit;
+using detail::is_hex;
+using detail::valid_percent;
 
 int hex_value(char character) noexcept {
     if (character >= '0' && character <= '9') {
@@ -46,26 +38,6 @@ int hex_value(char character) noexcept {
         return character - 'a' + 10;
     }
     return character - 'A' + 10;
-}
-
-bool valid_percent(std::string_view value, std::size_t index) noexcept {
-    return index + 2U < value.size() && value[index] == '%' &&
-           is_hex(value[index + 1U]) && is_hex(value[index + 2U]);
-}
-
-bool is_uri_unreserved(char character) noexcept {
-    return is_alpha(character) || is_digit(character) || character == '-' ||
-           character == '.' || character == '_' || character == '~';
-}
-
-bool is_uri_subdelim(char character) noexcept {
-    switch (character) {
-    case '!': case '$': case '&': case '\'': case '(': case ')': case '*':
-    case '+': case ',': case ';': case '=':
-        return true;
-    default:
-        return false;
-    }
 }
 
 bool is_valid_utf8(std::string_view value) noexcept {
@@ -155,21 +127,16 @@ bool valid_uri_component(std::string_view value, bool fragment) {
         return false;
     }
     for (std::size_t index = 0U; index < value.size(); ++index) {
-        const unsigned char byte = static_cast<unsigned char>(value[index]);
-        if (value[index] == '%') {
+        const char character = value[index];
+        if (character == '%') {
             if (!valid_percent(value, index)) {
                 return false;
             }
             index += 2U;
             continue;
         }
-        if (byte < 0x21U || byte > 0x7eU) {
-            return false;
-        }
-        const char character = static_cast<char>(byte);
-        if (!(is_uri_unreserved(character) || is_uri_subdelim(character) ||
-              character == ':' || character == '@' || character == '/' ||
-              character == '?' || (fragment && (character == '[' || character == ']')))) {
+        if (!detail::is_uri_query_char(character) &&
+            !(fragment && (character == '[' || character == ']'))) {
             return false;
         }
     }
@@ -191,25 +158,6 @@ bool valid_did_value(std::string_view value) noexcept {
             continue;
         }
         return false;
-    }
-    return true;
-}
-
-bool valid_dns_label(std::string_view label, bool allow_uppercase) noexcept {
-    if (label.empty() || label.size() > 63U ||
-        ((!is_alpha(label.front())) && (!is_digit(label.front()))) ||
-        ((!is_alpha(label.back())) && (!is_digit(label.back())))) {
-        return false;
-    }
-    for (const char character : label) {
-        const bool alpha = is_alpha(character);
-        if (alpha && allow_uppercase) {
-            continue;
-        }
-        if (!(is_digit(character) || (character >= 'a' && character <= 'z') ||
-              character == '-')) {
-            return false;
-        }
     }
     return true;
 }
@@ -400,17 +348,6 @@ bool read_varint(const std::vector<std::uint8_t>& bytes, std::size_t& position,
     return false;
 }
 
-void append_varint(std::vector<std::uint8_t>& output, std::uint64_t value) {
-    do {
-        std::uint8_t byte = static_cast<std::uint8_t>(value & 0x7fU);
-        value >>= 7U;
-        if (value != 0U) {
-            byte = static_cast<std::uint8_t>(byte | 0x80U);
-        }
-        output.push_back(byte);
-    } while (value != 0U);
-}
-
 struct ParsedCid {
     std::vector<std::uint8_t> bytes;
     std::uint64_t version;
@@ -434,15 +371,8 @@ std::optional<ParsedCid> parse_cid_bytes(std::vector<std::uint8_t> bytes) {
         position + digest_size != bytes.size()) {
         return std::nullopt;
     }
-    std::vector<std::uint8_t> canonical;
-    canonical.reserve(bytes.size());
-    append_varint(canonical, version);
-    append_varint(canonical, codec);
-    append_varint(canonical, hash_code);
-    append_varint(canonical, digest_size);
-    canonical.insert(canonical.end(), bytes.begin() + static_cast<std::ptrdiff_t>(position),
-                     bytes.end());
-    return ParsedCid{std::move(canonical), version, codec, hash_code,
+    // read_varint rejects overlong encodings; these bytes are already canonical.
+    return ParsedCid{std::move(bytes), version, codec, hash_code,
                      static_cast<std::size_t>(digest_size)};
 }
 
@@ -488,7 +418,7 @@ Result<Handle> Handle::parse(std::string value) {
     std::string canonical;
     canonical.reserve(value.size());
     for (std::size_t index = 0U; index < labels.size(); ++index) {
-        if (!valid_dns_label(labels[index], true)) {
+        if (!detail::valid_dns_label(labels[index])) {
             return Result<Handle>::failure(invalid("handle.parse", "invalid handle label"));
         }
         if (index != 0U) {
@@ -501,8 +431,7 @@ Result<Handle> Handle::parse(std::string value) {
         }
     }
     const std::string_view suffix = labels.back();
-    if (std::all_of(suffix.begin(), suffix.end(), is_digit) ||
-        !is_alpha(suffix.front())) {
+    if (!is_alpha(suffix.front())) {
         return Result<Handle>::failure(invalid("handle.parse", "numeric final label"));
     }
     return Result<Handle>::success(Handle(std::move(canonical)));
@@ -521,7 +450,7 @@ Result<Nsid> Nsid::parse(std::string value) {
     }
     for (std::size_t index = 0U; index < labels.size(); ++index) {
         const auto label = labels[index];
-        if (!valid_dns_label(label, true)) {
+        if (!detail::valid_dns_label(label)) {
             return Result<Nsid>::failure(invalid("nsid.parse", "invalid NSID part"));
         }
         if (index + 1U == labels.size() &&
@@ -709,8 +638,8 @@ Result<Cid> Cid::parse(std::string value) {
     if (!parsed.has_value()) {
         return Result<Cid>::failure(invalid("cid.parse", "invalid CIDv1 structure"));
     }
-    const std::string canonical = "b" + encode_base32(parsed->bytes);
-    return Result<Cid>::success(Cid(canonical,
+    auto canonical = "b" + encode_base32(parsed->bytes);
+    return Result<Cid>::success(Cid(std::move(canonical),
                                     std::move(parsed->bytes), parsed->version,
                                     parsed->codec, parsed->hash_code,
                                     parsed->digest_size));

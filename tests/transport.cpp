@@ -44,6 +44,9 @@ int request_validation() {
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[:::]/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://999.999.999.999/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://001.2.3.4/"))) return 1;
+    if (!BSKY_TEST_CHECK(TransportRequest::create(HttpMethod::Get, "https://0.1.2.255/?a?b=%2F").has_value())) return 1;
+    if (!BSKY_TEST_CHECK(TransportRequest::create(HttpMethod::Get, "https://123.456.789.test/").has_value())) return 1;
+    if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://a..example/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://example.com/%ZZ"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://example.com#fragment"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://example.com/path#fragment"))) return 1;
@@ -76,6 +79,8 @@ int request_validation() {
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[gggg::1:2]/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[1:::2]/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[fe80::1%25]/"))) return 1;
+    if (!BSKY_TEST_CHECK(TransportRequest::create(HttpMethod::Get, "https://[fe80::1%25en%30]/").has_value())) return 1;
+    if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[fe80::1%25en%3]/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[fe80::1%25bad:zone]/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://[::1]:/"))) return 1;
     if (!BSKY_TEST_CHECK(!TransportRequest::create(HttpMethod::Get, "https://example.com/path\\name"))) return 1;

@@ -51,9 +51,10 @@ callback registration and releases its payload/captures. Work-queue rejection
 before work admission remains the existing synchronous/terminal `Shutdown`
 path. There is no synchronous callback fallback.
 
-When no executor is supplied, the runtime creates a private adapter whose
-`post()` uses the existing `ModuleHub` task manager. This adapter is not a new
-worker, queue, event bus, or run loop. Operation work and default callback
+When no executor is supplied, the runtime posts the same guarded callable
+directly to the existing `ModuleHub` task manager. Only injected executors
+need `ExecutorTask`; the default path uses one `event_hub::Task` without
+wrapping an already type-erased task. Operation work and default callback
 delivery therefore retain the previous event-hub scheduling behavior. An
 injected executor changes only callback dispatch; operation admission,
 cancellation, terminal first-winner rules, typed-result ownership, and

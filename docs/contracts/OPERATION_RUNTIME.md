@@ -137,7 +137,7 @@ that work returns. A callback that has started retains its captures until the
 callback returns, just like a void-operation callback.
 
 Delivery posts through `RuntimeOptions::executor` when supplied. If it is
-empty, a private adapter posts through the existing `ModuleHub` task manager;
+empty, Runtime posts directly through the existing `ModuleHub` task manager;
 no second scheduler is created. If callback posting fails after registration,
 the operation still returns an admitted handle, closes the callback
 registration, and preserves the terminal outcome already committed. Rejection
@@ -216,8 +216,8 @@ rejection with `false`, and must enqueue asynchronously. An accepted task must
 run once or be destroyed; destruction is observable and suppresses the
 registration. The runtime never owns or stops an injected executor. If its
 queue remains open but does not drain, shutdown may time out; closing or
-draining that queue is the application's responsibility. The default adapter
-keeps the previous event-hub callback behavior. `post()` may be called
+draining that queue is the application's responsibility. Without an injected
+executor, Runtime posts directly to its hub task manager. `post()` may be called
 concurrently by completion threads. Executor implementations must not hold
 their internal queue lock while invoking or destroying tasks, because task
 destruction may run user capture destructors and reenter runtime state. An
@@ -321,8 +321,9 @@ delivery, move-only and throwing callables, callback-executor rejection and
 close-after-acceptance, typed callback lifetime, terminalization faults,
 registry cleanup, and capacity. The fake covers accepted, rejected, queued,
 running, closed, drained, and suppressed states. A private admission gate
-makes the producer/stop boundary deterministic without adding a production
-hook.
+makes the producer/stop boundary deterministic. The test access header is
+not installed, but the current static library still contains the hooks and
+fault injection code even with `BSKY_BUILD_TESTS=OFF`.
 Deadline cases cover already-expired admission, external and managed
 dispatch, cancellation and completion races, typed timeout delivery,
 callback suppression, capacity reuse, and the cooperative no-preemption rule.

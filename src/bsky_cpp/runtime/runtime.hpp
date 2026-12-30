@@ -282,37 +282,60 @@ struct TypedResultSlot {
     /// Synchronizes producer completion with callback delivery. A running
     /// operation may finish its work after cancellation/timeout has already
     /// delivered the terminal callback.
-    mutable std::mutex mutex;
-    /// Terminal typed result retained until callback delivery.
-    std::shared_ptr<Result<T>> result;
+    std::mutex mutex;
+    /// Only a success needs a payload; errors travel in the terminal result.
+    std::unique_ptr<Result<T>> result;
 
-    /// Replaces the retained result under the slot lock.
-    /// \param value Result payload to retain.
-    void store(std::shared_ptr<Result<T>> value) noexcept {
+    /// Retains a success and returns the status for the shared lifecycle.
+    /// \param value Result from the one producer.
+    /// \return Success or the original typed error.
+    Result<void> store(Result<T>&& value) {
+        if (!value) return Result<void>::failure(std::move(value.error()));
+        auto produced = std::make_unique<Result<T>>(std::move(value));
         std::lock_guard<std::mutex> lock(mutex);
-        result = std::move(value);
+        result.swap(produced);
+        return Result<void>::success();
     }
 
-    /// Moves the retained result out under the slot lock.
+    /// Transfers ownership so payload destruction never runs under the lock.
     /// \return The retained result, or null when none is available.
-    std::shared_ptr<Result<T>> take() noexcept {
+    std::unique_ptr<Result<T>> take() noexcept {
         std::lock_guard<std::mutex> lock(mutex);
         return std::move(result);
     }
-
-    /// Drops the retained result under the slot lock.
-    void clear() noexcept {
-        std::lock_guard<std::mutex> lock(mutex);
-        result.reset();
-    }
 };
+
+/// Adapts the one terminal delivery without retaining user work.
+/// \param slot Shared success channel.
+/// \param callback Optional typed callback.
+/// \param message Static diagnostic for a missing payload.
+/// \param operation Static operation name for the diagnostic.
+/// \return An empty callback or a one-shot terminal adapter.
+template <typename T>
+CompletionCallback typed_callback(std::shared_ptr<TypedResultSlot<T>> slot,
+                                  TypedCompletionCallback<T> callback,
+                                  const char* message, const char* operation) {
+    if (!callback) return {};
+    return [slot = std::move(slot), callback = std::move(callback),
+            message, operation](Result<void> terminal) mutable {
+        auto produced = slot->take();
+        if (!terminal) {
+            produced.reset();
+            callback(Result<T>::failure(std::move(terminal.error())));
+        } else if (produced) {
+            callback(std::move(*produced));
+        } else {
+            callback(Result<T>::failure(Error(ErrorCategory::Internal, message, operation)));
+        }
+    };
+}
 
 }  // namespace detail
 
 /// Event-hub-cpp-backed operation runtime for non-blocking void and typed work.
 /// Work execution uses one managed hub thread or the external caller; callback
-/// delivery uses the selected `IExecutor` (the default adapter uses that same
-/// hub task manager).
+/// delivery uses the injected `IExecutor` or, by default, the same hub task
+/// manager directly.
 /// submit(), stop, shutdown, and handles support concurrent calls. External
 /// processing has one consumer; overlapping/reentrant passes return Conflict.
 /// Object destruction/moving must not race access to that same Runtime object.
@@ -503,42 +526,10 @@ public:
 
         OperationWork erased_work = [work = std::move(work), slot](
                                         CancellationToken token) mutable {
-            auto typed = work(token);
-            auto produced = std::make_shared<Result<T>>(std::move(typed));
-            const bool success = static_cast<bool>(*produced);
-            std::optional<Error> error;
-            if (!success) error.emplace(produced->error());
-            slot->store(std::move(produced));
-            if (success) {
-                return Result<void>::success();
-            }
-            return Result<void>::failure(std::move(*error));
+            return slot->store(work(token));
         };
-
-        CompletionCallback erased_callback;
-        if (callback) {
-            erased_callback = [callback = std::move(callback), slot](
-                                  Result<void> terminal) mutable {
-                if (!terminal) {
-                    slot->clear();
-                    callback(Result<T>::failure(
-                        Error(terminal.error())));
-                    return;
-                }
-
-                auto produced = slot->take();
-                if (produced) {
-                    auto typed = std::move(*produced);
-                    callback(std::move(typed));
-                    return;
-                }
-
-                callback(Result<T>::failure(Error(
-                    ErrorCategory::Internal,
-                    "typed result was not produced",
-                    "runtime.typed_operation")));
-            };
-        }
+        auto erased_callback = detail::typed_callback(
+            slot, std::move(callback), "typed result was not produced", "runtime.typed_operation");
 
         return submit(std::move(erased_work), std::move(erased_callback),
                       std::move(options));

@@ -91,16 +91,6 @@ public:
                      event_hub::ModuleExecutionMode::private_thread, 1U}) {}
 };
 
-class EventHubExecutor final : public IExecutor {
-public:
-    explicit EventHubExecutor(RuntimeCore& core) noexcept : m_core(core) {}
-
-    bool post(MoveOnlyFunction<void()> task) override;
-
-private:
-    RuntimeCore& m_core;
-};
-
 struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     explicit RuntimeCore(RuntimeOptions value) : options(std::move(value)) {
         if (options.max_in_flight != 0U) {
@@ -113,9 +103,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             blocking_module =
                 &hub.emplace_module<BlockingTransportModule>();
         }
-        executor = options.executor
-                       ? std::move(options.executor)
-                       : std::make_shared<EventHubExecutor>(*this);
     }
 
     Result<void> start() {
@@ -299,6 +286,87 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         return deadline;
     }
 
+    // Admission and stop share the registry lock. Lane-specific reservations
+    // and synchronous registration failures still belong to each submitter.
+    std::optional<Error> admission_error_locked(const char* operation) const {
+        if (!accepting) {
+            return Error(ErrorCategory::Shutdown, "runtime is not accepting operations", operation);
+        }
+        if (operations.size() >= options.max_in_flight) {
+            return Error(ErrorCategory::Backpressure, "operation admission limit reached", operation);
+        }
+        return std::nullopt;
+    }
+
+    event_hub::TaskId post_deadline(const std::shared_ptr<OperationState>& state,
+                                    Runtime::TimePoint deadline) noexcept {
+        try {
+            return module->tasks().post_at(
+                deadline, [weak = std::weak_ptr<OperationState>(state)] {
+                    if (auto live = weak.lock()) live->core->timeout(live);
+                },
+                event_hub::TaskOptions{event_hub::TaskPriority::high});
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    // False means the runtime has already settled the admitted operation.
+    // Adapter rejection *after* a start reservation is synchronous instead.
+    bool prepare_dispatch(const std::shared_ptr<OperationState>& state,
+                          const OperationOptions& operation_options, bool expired) {
+        const auto& deadline = operation_options.deadline;
+        // Only this submitter can change admission before start(). Stop and
+        // timeout may complete the operation but leave its reservation intact.
+        const bool native = state->async_admission == OperationState::AsyncAdmission::pending;
+        if (!native && !deadline) return true;
+
+        event_hub::TaskId timeout_id = 0;
+        if (deadline && !expired) {
+            timeout_id = post_deadline(state, *deadline);
+            if (native && timeout_id != 0 && async_timeout_registration_hook) {
+                async_timeout_registration_hook(state);
+            }
+        }
+
+        std::shared_ptr<AsyncTransport> released_transport;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            // Publish the timer and reserve start atomically with respect to
+            // timeout/stop, including when there was no timer to publish.
+            if ((!deadline || timeout_id != 0) && !state->completed) {
+                state->timeout_task_id = timeout_id;
+                if (native) state->async_admission = OperationState::AsyncAdmission::starting;
+                return true;
+            }
+            if (native) {
+                state->async_admission = OperationState::AsyncAdmission::none;
+                released_transport = std::move(state->async_transport);
+                --async_transport_leases;
+            }
+        }
+        if (timeout_id != 0) (void)module->tasks().cancel(timeout_id);
+        released_transport.reset();
+
+        if (expired) {
+            timeout(state);
+        } else if (deadline && timeout_id == 0) {
+            try {
+                complete(state, Result<void>::failure(Error(
+                    ErrorCategory::Shutdown, "deadline registration was rejected",
+                    "runtime.deadline")));
+            } catch (...) {
+                emergency_complete(state, ErrorCategory::Shutdown);
+            }
+        } else if (native) {
+            // Terminal delivery was held back while admission was pending.
+            dispatch_callback(state);
+        }
+        if (native) finish_work(state);
+        else abandon_work(state);
+        return false;
+    }
+
     Result<OperationHandle> submit(OperationWork work,
                                    CompletionCallback callback,
                                    OperationOptions operation_options,
@@ -312,15 +380,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         state->callback = std::move(callback);
         state->callback_done = !state->callback;
         state->blocking = blocking;
-        bool queued = false;
         bool expired = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!accepting) return Result<OperationHandle>::failure(Error(
-                ErrorCategory::Shutdown, "runtime is not accepting operations", "runtime.submit"));
-            if (operations.size() >= options.max_in_flight) {
-                return Result<OperationHandle>::failure(Error(
-                    ErrorCategory::Backpressure, "operation admission limit reached", "runtime.submit"));
+            if (auto error = admission_error_locked("runtime.submit")) {
+                return Result<OperationHandle>::failure(std::move(*error));
             }
             if (blocking &&
                 (blocking_module == nullptr ||
@@ -339,54 +403,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             if (submit_admission_hook) submit_admission_hook();
         }
 
-        if (expired) {
-            timeout(state);
-            abandon_work(state);
+        if (!prepare_dispatch(state, operation_options, expired)) {
             return Result<OperationHandle>::success(OperationHandle(state));
         }
 
-        if (operation_options.deadline) {
-            event_hub::TaskId timeout_id = 0;
-            try {
-                timeout_id = module->tasks().post_at(
-                    *operation_options.deadline,
-                    [weak = std::weak_ptr<OperationState>(state)] {
-                        if (auto live = weak.lock()) live->core->timeout(live);
-                    },
-                    event_hub::TaskOptions{event_hub::TaskPriority::high});
-            } catch (...) {
-                timeout_id = 0;
-            }
-
-            if (timeout_id == 0) {
-                try {
-                    complete(state, Result<void>::failure(Error(
-                        ErrorCategory::Shutdown,
-                        "deadline registration was rejected",
-                        "runtime.deadline")));
-                } catch (...) {
-                    emergency_complete(state, ErrorCategory::Shutdown);
-                }
-                abandon_work(state);
-                return Result<OperationHandle>::success(OperationHandle(state));
-            }
-
-            bool cancel_timeout = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (state->completed) {
-                    cancel_timeout = true;
-                } else {
-                    state->timeout_task_id = timeout_id;
-                }
-            }
-            if (cancel_timeout) {
-                (void)module->tasks().cancel(timeout_id);
-                abandon_work(state);
-                return Result<OperationHandle>::success(OperationHandle(state));
-            }
-        }
-
+        bool queued = false;
         try {
             auto* work_module =
                 blocking ? static_cast<event_hub::Module*>(blocking_module)
@@ -437,38 +458,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         OperationWork work = [transport = std::move(transport),
                               request = std::move(request), slot](
                                  CancellationToken token) mutable {
-            auto response = transport->send(request, token);
-            auto produced = std::make_shared<Result<TransportResponse>>(
-                std::move(response));
-            const bool success = static_cast<bool>(*produced);
-            std::optional<Error> error;
-            if (!success) error.emplace(produced->error());
-            slot->store(std::move(produced));
-            if (success) return Result<void>::success();
-            return Result<void>::failure(std::move(*error));
+            return slot->store(transport->send(request, token));
         };
-
-        CompletionCallback erased_callback;
-        if (callback) {
-            erased_callback = [callback = std::move(callback), slot](
-                                  Result<void> terminal) mutable {
-                if (!terminal) {
-                    slot->clear();
-                    callback(Result<TransportResponse>::failure(
-                        Error(terminal.error())));
-                    return;
-                }
-                auto produced = slot->take();
-                if (produced) {
-                    callback(std::move(*produced));
-                    return;
-                }
-                callback(Result<TransportResponse>::failure(Error(
-                    ErrorCategory::Internal,
-                    "blocking transport result was not produced",
-                    "runtime.submit_blocking")));
-            };
-        }
+        auto erased_callback = detail::typed_callback(
+            slot, std::move(callback), "blocking transport result was not produced",
+            "runtime.submit_blocking");
 
         return submit(std::move(work), std::move(erased_callback),
                       std::move(operation_options), true);
@@ -505,18 +499,9 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         if (already_completed) return;
 
         try {
-            auto produced = std::make_shared<Result<TransportResponse>>(std::move(response));
-            const bool success = static_cast<bool>(*produced);
-            std::optional<Error> error;
-            if (!success) error.emplace(produced->error());
-            slot->store(std::move(produced));
-            if (success) {
-                complete(state, Result<void>::success());
-            } else {
-                complete(state, Result<void>::failure(std::move(*error)));
-            }
+            complete(state, slot->store(std::move(response)));
         } catch (...) {
-            slot->clear();
+            slot->take();
             try {
                 complete(state, Result<void>::failure(Error(
                     ErrorCategory::Internal,
@@ -567,46 +552,19 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
             std::is_nothrow_move_constructible<Result<TransportResponse>>::value,
             "native async transport requires a nothrow-move response result");
         auto slot = std::make_shared<detail::TypedResultSlot<TransportResponse>>();
-        CompletionCallback erased_callback;
-        if (callback) {
-            erased_callback = [callback = std::move(callback), slot](
-                                  Result<void> terminal) mutable {
-                if (!terminal) {
-                    slot->clear();
-                    callback(Result<TransportResponse>::failure(
-                        Error(terminal.error())));
-                    return;
-                }
-                auto produced = slot->take();
-                if (produced) {
-                    callback(std::move(*produced));
-                    return;
-                }
-                callback(Result<TransportResponse>::failure(Error(
-                    ErrorCategory::Internal,
-                    "native async transport result was not produced",
-                    "runtime.submit_async")));
-            };
-        }
-
         auto state = std::make_shared<OperationState>();
         state->core = shared_from_this();
-        state->callback = std::move(erased_callback);
+        state->callback = detail::typed_callback(
+            slot, std::move(callback), "native async transport result was not produced",
+            "runtime.submit_async");
         state->callback_done = !state->callback;
         state->async_admission = OperationState::AsyncAdmission::pending;
         state->async_transport = transport;
         bool expired = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!accepting) return Result<OperationHandle>::failure(Error(
-                ErrorCategory::Shutdown,
-                "runtime is not accepting operations",
-                "runtime.submit_async"));
-            if (operations.size() >= options.max_in_flight) {
-                return Result<OperationHandle>::failure(Error(
-                    ErrorCategory::Backpressure,
-                    "operation admission limit reached",
-                    "runtime.submit_async"));
+            if (auto error = admission_error_locked("runtime.submit_async")) {
+                return Result<OperationHandle>::failure(std::move(*error));
             }
             if (async_transport_leases >= options.max_in_flight) {
                 return Result<OperationHandle>::failure(Error(
@@ -614,21 +572,19 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                     "deferred native async transport limit reached",
                     "runtime.submit_async"));
             }
-            std::pair<std::unordered_map<OperationState*,
-                                         std::shared_ptr<OperationState>>::iterator,
-                      bool> insertion;
+            bool inserted = false;
             try {
                 if (consume_fault(RuntimeFaultPoint::AsyncRegistration)) {
                     throw std::bad_alloc();
                 }
-                insertion = operations.emplace(state.get(), state);
+                inserted = operations.emplace(state.get(), state).second;
             } catch (...) {
                 return Result<OperationHandle>::failure(Error(
                     ErrorCategory::Internal,
                     "native async operation registration failed",
                     "runtime.submit_async"));
             }
-            if (!insertion.second) {
+            if (!inserted) {
                 return Result<OperationHandle>::failure(Error(
                     ErrorCategory::Conflict,
                     "native async operation registration collided",
@@ -640,110 +596,8 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                       *operation_options.deadline <= std::chrono::steady_clock::now();
         }
 
-        if (expired) {
-            std::shared_ptr<AsyncTransport> released_transport;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                state->async_admission = OperationState::AsyncAdmission::none;
-                released_transport = std::move(state->async_transport);
-                if (released_transport && async_transport_leases != 0U) {
-                    --async_transport_leases;
-                }
-            }
-            released_transport.reset();
-            timeout(state);
-            finish_work(state);
+        if (!prepare_dispatch(state, operation_options, expired)) {
             return Result<OperationHandle>::success(OperationHandle(state));
-        }
-
-        if (operation_options.deadline) {
-            event_hub::TaskId timeout_id = 0;
-            try {
-                timeout_id = module->tasks().post_at(
-                    *operation_options.deadline,
-                    [weak = std::weak_ptr<OperationState>(state)] {
-                        if (auto live = weak.lock()) live->core->timeout(live);
-                    },
-                    event_hub::TaskOptions{event_hub::TaskPriority::high});
-            } catch (...) {
-                timeout_id = 0;
-            }
-            if (timeout_id == 0) {
-                std::shared_ptr<AsyncTransport> released_transport;
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    // No adapter admission has happened yet.  Leave the
-                    // pending state before committing the runtime-side
-                    // deadline failure so the normal callback path can run
-                    // and retire the admitted operation.
-                    state->async_admission = OperationState::AsyncAdmission::none;
-                    released_transport = std::move(state->async_transport);
-                    if (released_transport && async_transport_leases != 0U) {
-                        --async_transport_leases;
-                    }
-                }
-                released_transport.reset();
-                try {
-                    complete(state, Result<void>::failure(Error(
-                        ErrorCategory::Shutdown,
-                        "deadline registration was rejected",
-                        "runtime.deadline")));
-                } catch (...) {
-                    emergency_complete(state, ErrorCategory::Shutdown);
-                }
-                finish_work(state);
-                return Result<OperationHandle>::success(OperationHandle(state));
-            }
-            // Test-only gate used to exercise the interval in which the
-            // upstream timer exists but its id has not yet been published in
-            // the operation state. It is intentionally outside the mutex so
-            // the timer can complete the operation on the external consumer.
-            if (async_timeout_registration_hook) async_timeout_registration_hook(state);
-            bool cancel_timeout = false;
-            std::shared_ptr<AsyncTransport> released_transport;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (state->completed) {
-                    cancel_timeout = true;
-                    state->async_admission = OperationState::AsyncAdmission::none;
-                    released_transport = std::move(state->async_transport);
-                    if (released_transport && async_transport_leases != 0U) {
-                        --async_transport_leases;
-                    }
-                } else {
-                    state->timeout_task_id = timeout_id;
-                    state->async_admission = OperationState::AsyncAdmission::starting;
-                }
-            }
-            if (cancel_timeout) (void)module->tasks().cancel(timeout_id);
-            if (cancel_timeout) {
-                released_transport.reset();
-                dispatch_callback(state);
-                finish_work(state);
-                return Result<OperationHandle>::success(OperationHandle(state));
-            }
-        } else {
-            bool cancel_start = false;
-            std::shared_ptr<AsyncTransport> released_transport;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (state->completed) {
-                    cancel_start = true;
-                    state->async_admission = OperationState::AsyncAdmission::none;
-                    released_transport = std::move(state->async_transport);
-                    if (released_transport && async_transport_leases != 0U) {
-                        --async_transport_leases;
-                    }
-                } else {
-                    state->async_admission = OperationState::AsyncAdmission::starting;
-                }
-            }
-            if (cancel_start) {
-                released_transport.reset();
-                dispatch_callback(state);
-                finish_work(state);
-                return Result<OperationHandle>::success(OperationHandle(state));
-            }
         }
 
         auto completion = [weak = std::weak_ptr<OperationState>(state), slot](
@@ -871,8 +725,11 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
                 std::weak_ptr<OperationState>(state));
             bool accepted = false;
             try {
-                accepted = executor->post(MoveOnlyFunction<void()>(
-                    [guard]() mutable { (*guard)(); }));
+                // Erase the callable once, in the chosen executor's task type.
+                auto task = [guard] { (*guard)(); };
+                accepted = options.executor
+                               ? options.executor->post(std::move(task))
+                               : module->tasks().post(std::move(task)) != 0U;
             } catch (...) {
                 accepted = false;
             }
@@ -1207,7 +1064,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
     event_hub::ModuleHub hub;
     RuntimeModule* module = nullptr;
     BlockingTransportModule* blocking_module = nullptr;
-    std::shared_ptr<IExecutor> executor;
     mutable std::mutex mutex;
     std::condition_variable condition;
     std::unordered_map<OperationState*, std::shared_ptr<OperationState>> operations;
@@ -1247,15 +1103,6 @@ struct RuntimeCore final : std::enable_shared_from_this<RuntimeCore> {
         return false;
     }
 };
-
-bool EventHubExecutor::post(MoveOnlyFunction<void()> task) {
-    try {
-        return m_core.module->tasks().post(
-                   [task = std::move(task)]() mutable { task(); }) != 0U;
-    } catch (...) {
-        return false;
-    }
-}
 
 CallbackDispatchGuard::~CallbackDispatchGuard() {
     if (invoked.load(std::memory_order_acquire)) return;

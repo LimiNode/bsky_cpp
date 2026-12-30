@@ -130,6 +130,16 @@ bool result_success_and_error() {
         return false;
     }
 
+    bsky_cpp::Error lengths(bsky_cpp::ErrorCategory::Internal, "metadata lengths");
+    const std::string limit(256U, 'a');
+    lengths.add_metadata("error_name", limit);
+    lengths.add_metadata("error_name", limit + "a");
+    if (!BSKY_TEST_CHECK(lengths.metadata().size() == 2U &&
+                         lengths.metadata()[0].value == limit &&
+                         lengths.metadata()[1].value == "<redacted>")) {
+        return false;
+    }
+
     bsky_cpp::Error bounded(bsky_cpp::ErrorCategory::Internal, "bounded");
     for (int index = 0; index < 32; ++index) {
         bounded.add_metadata("status", "503");

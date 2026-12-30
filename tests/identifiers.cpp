@@ -144,6 +144,12 @@ int main() {
     if (!BSKY_TEST_CHECK(!Cid::parse("bafyreia"))) return 1;
     if (!BSKY_TEST_CHECK(!Cid::parse("b!invalid"))) return 1;
     if (!BSKY_TEST_CHECK(!Cid::parse("b" + base32({1U, 0x71U, 0x12U, 0x80U})))) return 1;
+    const std::vector<std::uint8_t> multibyte{1U, 0x80U, 1U, 0x81U, 1U, 1U, 0xabU};
+    auto cid = Cid::parse("f018001810101ab");
+    if (!BSKY_TEST_CHECK(cid && cid.value().bytes() == multibyte &&
+                         cid.value().to_string() == "b" + base32(multibyte))) return 1;
+    if (!BSKY_TEST_CHECK(!Cid::parse("f01808100810101ab"))) return 1; // Overlong codec.
+    if (!BSKY_TEST_CHECK(!Cid::parse("f01800181018100ab"))) return 1; // Overlong length.
 
     auto cid_v0 = Cid::parse("QmNLfbof5rLekrACjeuLk9JmGZD2HDBHCU4z16iYKmx5SE");
     if (!BSKY_TEST_CHECK(cid_v0 && cid_v0.value().version() == 0U &&

@@ -143,8 +143,6 @@ void Error::add_metadata(std::string key, std::string value) {
         value = "<redacted>";
     } else if (!is_valid_value(key, value)) {
         value = "<redacted>";
-    } else if (value.size() > kMaxMetadataValueBytes) {
-        value.resize(kMaxMetadataValueBytes);
     }
 
     if (key.size() + value.size() > kMaxMetadataBytes ||

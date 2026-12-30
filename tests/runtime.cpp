@@ -2304,6 +2304,31 @@ struct PausedDestruction {
     int& m_count;
 };
 
+void typed_payload_cleanup() {
+    using Payload = std::unique_ptr<PausedDestruction>;
+    auto slot = std::make_shared<bsky_cpp::runtime::detail::TypedResultSlot<Payload>>();
+    Gate entered, release;
+    int destroyed = 0;
+    bool delivered = false;
+    BSKY_RUNTIME_CHECK(slot->store(Result<Payload>::success(
+        std::make_unique<PausedDestruction>(entered, release, destroyed))));
+    auto deliver = bsky_cpp::runtime::detail::typed_callback<Payload>(
+        slot, [&destroyed, &delivered](Result<Payload> outcome) {
+            BSKY_RUNTIME_CHECK(!outcome && outcome.error().category() == ErrorCategory::Cancelled);
+            BSKY_RUNTIME_CHECK(destroyed == 1);
+            delivered = true;
+        }, "missing payload", "test");
+    std::thread delivery([&deliver] {
+        deliver(Result<void>::failure(Error(ErrorCategory::Cancelled, "cancelled")));
+    });
+    entered.wait();
+    // The losing payload is still being destroyed, but its slot must be free.
+    BSKY_RUNTIME_CHECK(!slot->take());
+    release.signal();
+    delivery.join();
+    BSKY_RUNTIME_CHECK(delivered && destroyed == 1);
+}
+
 void callback_destruction_quiescence() {
     for (const bool terminalization_fault : {false, true}) {
         Gate entered, release;
@@ -3261,6 +3286,7 @@ int main() {
     notifier_and_move_assignment();
     typed_operations();
     typed_callback_lifetime();
+    typed_payload_cleanup();
     typed_terminal_races_and_faults();
     injected_executor_lifecycle();
     operation_deadline_semantics();
