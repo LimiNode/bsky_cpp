@@ -1,4 +1,5 @@
 #include "bsky_cpp/transport/transport.hpp"
+#include "bsky_cpp/core/detail/uri_syntax.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -64,119 +65,15 @@ bool valid_header_name(std::string_view value) noexcept {
     return true;
 }
 
-bool is_hex_digit(unsigned char character) noexcept {
-    return (character >= '0' && character <= '9') ||
-           (character >= 'a' && character <= 'f') ||
-           (character >= 'A' && character <= 'F');
-}
-
-bool valid_percent_escapes(std::string_view value) noexcept {
-    for (std::size_t index = 0U; index < value.size(); ++index) {
-        const unsigned char character = static_cast<unsigned char>(value[index]);
-        if (character == '%') {
-            if (index + 2U >= value.size() || !is_hex_digit(value[index + 1U]) ||
-                !is_hex_digit(value[index + 2U])) {
-                return false;
-            }
-            index += 2U;
-        } else if (character < 0x20U || character == 0x7fU || character >= 0x80U ||
-                   std::isspace(character) != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool is_unreserved(unsigned char character) noexcept {
-    return (character >= 'A' && character <= 'Z') ||
-           (character >= 'a' && character <= 'z') ||
-           (character >= '0' && character <= '9') || character == '-' ||
-           character == '.' || character == '_' || character == '~';
-}
-
-bool is_sub_delim(unsigned char character) noexcept {
-    return character == '!' || character == '$' || character == '&' ||
-           character == '\'' || character == '(' || character == ')' ||
-           character == '*' || character == '+' || character == ',' ||
-           character == ';' || character == '=';
-}
-
 bool valid_uri_target(std::string_view target) noexcept {
-    bool query = false;
     for (std::size_t index = 0U; index < target.size(); ++index) {
-        const unsigned char character = static_cast<unsigned char>(target[index]);
-        if (character == '%') {
+        if (target[index] == '%') {
+            if (!detail::valid_percent(target, index)) {
+                return false;
+            }
             index += 2U;
-            continue;
-        }
-        if (character == '?') {
-            query = true;
-            continue;
-        }
-        if (is_unreserved(character) || is_sub_delim(character) || character == ':' ||
-            character == '@' || character == '/' || (query && character == '?')) {
-            continue;
-        }
-        return false;
-    }
-    return true;
-}
-
-bool valid_dns_host(std::string_view host) noexcept {
-    if (host.empty() || host.size() > 253U || host.front() == '.' || host.back() == '.') {
-        return false;
-    }
-    bool all_numeric = true;
-    std::size_t label_count = 0U;
-    std::size_t label_start = 0U;
-    while (label_start < host.size()) {
-        const std::size_t label_end = host.find('.', label_start);
-        const std::size_t end = label_end == std::string_view::npos ? host.size() : label_end;
-        if (end == label_start || end - label_start > 63U || host[label_start] == '-' ||
-            host[end - 1U] == '-') {
+        } else if (!detail::is_uri_query_char(target[index])) {
             return false;
-        }
-        for (std::size_t index = label_start; index < end; ++index) {
-            const unsigned char character = static_cast<unsigned char>(host[index]);
-            if (character < '0' || character > '9') {
-                all_numeric = false;
-            }
-            if (!((character >= 'A' && character <= 'Z') ||
-                  (character >= 'a' && character <= 'z') ||
-                  (character >= '0' && character <= '9') || character == '-')) {
-                return false;
-            }
-        }
-        ++label_count;
-        if (label_end == std::string_view::npos) {
-            break;
-        }
-        label_start = label_end + 1U;
-    }
-    if (all_numeric && label_count == 4U) {
-        label_start = 0U;
-        while (label_start < host.size()) {
-            const std::size_t label_end = host.find('.', label_start);
-            const std::size_t end = label_end == std::string_view::npos ? host.size() : label_end;
-            if (end - label_start > 3U ||
-                (end - label_start > 1U && host[label_start] == '0')) {
-                return false;
-            }
-            unsigned int value = 0U;
-            for (std::size_t index = label_start; index < end; ++index) {
-                const unsigned int digit = static_cast<unsigned int>(host[index] - '0');
-                if (value > (255U - digit) / 10U) {
-                    return false;
-                }
-                value = value * 10U + digit;
-            }
-            if (value > 255U) {
-                return false;
-            }
-            if (label_end == std::string_view::npos) {
-                break;
-            }
-            label_start = label_end + 1U;
         }
     }
     return true;
@@ -215,6 +112,26 @@ bool valid_ipv4_literal(std::string_view value) noexcept {
     return components == 4U;
 }
 
+bool valid_dns_host(std::string_view host) noexcept {
+    if (host.empty() || host.size() > 253U || host.back() == '.') {
+        return false;
+    }
+    std::size_t labels = 0U;
+    bool all_numeric = true;
+    for (std::size_t start = 0U; start < host.size();) {
+        const auto end = host.find('.', start);
+        const auto label = host.substr(start, end - start);
+        if (!detail::valid_dns_label(label)) {
+            return false;
+        }
+        ++labels;
+        all_numeric = all_numeric && std::all_of(label.begin(), label.end(), detail::is_digit);
+        if (end == std::string_view::npos) break;
+        start = end + 1U;
+    }
+    return !all_numeric || labels != 4U || valid_ipv4_literal(host);
+}
+
 bool valid_ipv6_literal(std::string_view host) noexcept {
     const std::size_t zone = host.find('%');
     const std::string_view address = host.substr(0U, zone);
@@ -228,16 +145,15 @@ bool valid_ipv6_literal(std::string_view host) noexcept {
     if (zone != std::string_view::npos) {
         const std::string_view identifier = host.substr(zone + 3U);
         for (std::size_t index = 0U; index < identifier.size(); ++index) {
-            const unsigned char character = static_cast<unsigned char>(identifier[index]);
+            const char character = identifier[index];
             if (character == '%') {
-                if (index + 2U >= identifier.size() || !is_hex_digit(identifier[index + 1U]) ||
-                    !is_hex_digit(identifier[index + 2U])) {
+                if (!detail::valid_percent(identifier, index)) {
                     return false;
                 }
                 index += 2U;
                 continue;
             }
-            if (!is_unreserved(character)) {
+            if (!detail::is_uri_unreserved(character)) {
                 return false;
             }
         }
@@ -276,10 +192,8 @@ bool valid_ipv6_literal(std::string_view host) noexcept {
                 if (component.size() > 4U) {
                     return false;
                 }
-                for (const unsigned char character : component) {
-                    if (!((character >= 'A' && character <= 'F') ||
-                          (character >= 'a' && character <= 'f') ||
-                          (character >= '0' && character <= '9'))) {
+                for (const char character : component) {
+                    if (!detail::is_hex(character)) {
                         return false;
                     }
                 }
@@ -357,9 +271,6 @@ bool valid_url(std::string_view value) noexcept {
         if (std::isspace(character) != 0) {
             return false;
         }
-    }
-    if (!valid_percent_escapes(value)) {
-        return false;
     }
     if (authority.front() == '[') {
         const std::size_t closing = authority.find(']');
